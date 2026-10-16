@@ -1,0 +1,89 @@
+sumtag -- how to run the programs
+=================================
+
+Four commands ship here: sumtag, which stamps each file with an XXH3 checksum
+in the user.sumtag extended attribute, plus three experimental companions that
+read the database sumtag writes -- grouper (find near-identical directories),
+dedupe (delete redundant copies), dbmerge (combine per-volume databases).
+
+INSTALL
+
+    scripts/setup-venv.sh   once per machine: builds .venv, pip install -e .
+    pip install -e .        or, into an environment of your own
+    pipx install sumtag     end users
+
+Installed, each command is on PATH.  From a checkout without installing, run
+python3 -m sumtag, -m sumtag.grouper, -m sumtag.dedupe, -m sumtag.dbmerge --
+same code, same behavior.
+
+SUMTAG -- stamp, verify, prune
+
+    sumtag [OPTIONS] DIRECTORY [DIRECTORY...]
+
+Every run must name one action, and at least one directory (there is no
+current-directory default -- pass . explicitly):
+
+    sumtag --sum .                            stamp; current files are skipped
+    sumtag --sum --database db.sqlite /data   stamp and mirror into a database
+    sumtag --verify /backup                   recompute, compare, write nothing
+    sumtag --import --database db.sqlite /data  copy existing xattrs into the db
+    sumtag --locate --database db.sqlite /data  also capture stat() columns
+    sumtag --prune-dirs --database db.sqlite /data  drop rows of vanished dirs
+    sumtag --prune-all  --database db.sqlite /data  also check each file row
+    sumtag --remove /tmp/scratch              strip stamps (testing/reset only)
+
+Modifiers: -n preview (writes nothing), -v explain each decision (the default
+is one bare path per file), -q silence, --progress live bar for slow files,
+--prescan count first for nnn/mmm counters, --db-prescan take those totals from
+the database instead of re-walking, -f re-hash unconditionally, --exclude
+PATTERN, --no-ignore, --si.  A directory holding a file named @sumtag-ignore is
+skipped along with its whole subtree.
+
+GROUPER -- find directories with the same contents
+
+    grouper --database DB [ACTION] [OPTIONS]
+
+Three persisted stages, so later stages are cheap to re-run:
+
+    grouper --database db.sqlite --prep           --index then --pairs
+    grouper --database db.sqlite --threshold 0.9  group and report
+    grouper --database db.sqlite                  print the stored grouping
+    grouper --database db.sqlite --compare A B    also --ls/--dupes/--top
+
+Also: --fn NAME comparison function, --name (only same-named dirs may pair),
+--jobs N workers (a memory knob too), --min-sim X storage floor, --max-df N
+candidate cap, --sort bond|files|size|tree-size, --progress, --clean-db (drop
+grouper's derived tables and VACUUM).
+
+DEDUPE -- delete redundant copies (it really deletes files)
+
+    dedupe --database DB [--delete] ACTUAL CULL...
+
+ACTUAL is the copy kept, never modified; each CULL loses every file whose
+digest duplicates one in the corresponding ACTUAL directory.  A bare run is a
+full preview -- deleting requires --delete:
+
+    dedupe --database db.sqlite /keep/proj /old/proj           preview
+    dedupe --database db.sqlite --delete /keep/proj /old/proj  do it
+    dedupe --database db.sqlite -n /keep/proj /old/proj        offline guess
+
+Spell the roots as sumtag scanned them.  -n/--offline predicts from database
+rows alone (nothing need be mounted) and cannot be combined with --delete.
+
+DBMERGE -- one database from many
+
+    dbmerge --database TARGET SOURCE...
+    dbmerge --database all.sqlite vol1.sqlite vol2.sqlite
+    dbmerge --database all.sqlite -n vol1.sqlite     preview
+
+Sources are read-only; each is authoritative for its own mountpoints, and no
+two may record the same one.  --progress shows one bar across all sources.
+
+EXIT STATUS
+    0 nothing to report; 1 found something (corruption, stale rows,
+    duplicates, or a completed merge); 2 errors or refusal; 130 interrupted
+    -- Ctrl-C still prints the run summary.
+
+MORE -- man ./man/sumtag.1, and grouper.1, dedupe.1, dbmerge.1 (.txt and .pdf
+renderings sit beside them); CLAUDE.md holds the design rationale.  Tests:
+.venv/bin/python -m tests.harness and -m unittest discover -s tests
