@@ -114,6 +114,32 @@ class RefindTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out.splitlines(), ["/Users/x/linus.txt"])
 
+    def test_root_mount_and_unnormalized_paths(self) -> None:
+        # The fast path concatenates; these are the shapes it must still
+        # normalize: a / mount (no '//'), './' and '..' components, a
+        # doubled slash, a trailing-slash mount, and hidden names (which
+        # take the normpath branch harmlessly).
+        _make_db(self.db, {
+            "/": [("home/linus/a",)],
+            "/Volumes/tank1/": [("x/./linus.c",), ("y//linus.h",),
+                                ("z/../linus.o",), ("q/.linusrc",)]})
+        code, out, _ = _run(["--database", self.db, "linus"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [
+            "/home/linus/",
+            "/Volumes/tank1/linus.o",
+            "/Volumes/tank1/q/.linusrc",
+            "/Volumes/tank1/x/linus.c",
+            "/Volumes/tank1/y/linus.h"])
+
+    def test_root_is_never_reported(self) -> None:
+        # A pattern matching the empty string matches every name; / itself
+        # (whose name is empty) must still never appear.
+        _make_db(self.db, {"/": [("a",)], "//": [("b/c",)]})
+        code, out, _ = _run(["--database", self.db, "^$|a|b|c"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), ["/a", "/b/", "/b/c"])
+
     def test_offline_indicator_falls_back_to_stored_mode(self) -> None:
         _make_db(self.db, {"/Volumes/tank1": [
             ("bin/run-linus", stat.S_IFREG | 0o755),

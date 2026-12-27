@@ -109,22 +109,41 @@ def find(conn: sqlite3.Connection, pattern: re.Pattern,
     databases searched, so files and derived directories from every one
     share one namespace and a path is reported once; if a path is somehow
     both a file and a derived directory (the databases disagree about what
-    is there), the file row wins -- it is what a database stamped."""
-    rows = conn.execute(
-        "SELECT m.path, f.rel_path, f.mode FROM files f "
-        "JOIN mountpoints m ON m.id = f.mountpoint_id")
-    for mount, rel, mode in rows:
-        path = os.path.normpath(os.path.join(mount, rel))
-        if pattern.search(os.path.basename(path)):
+    is there), the file row wins -- it is what a database stamped.
+
+    This loop runs once per row -- tens of millions on a real archive -- so
+    it avoids os.path (profiled 2026-12-27: dirname/join/normpath were ~85%
+    of the run, the regex ~4%). Paths are built by concatenation and split
+    with rpartition; normpath runs only on the rare path that could need it
+    (any '/.' -- the firmlink '../' form, './' -- or '//', or a trailing
+    '/'), which also catches harmless hidden names, a cheap false positive.
+    The mount prefixes are normalized once, up front."""
+    search = pattern.search
+    # Mountpoint id -> concatenation prefix: '' for /, so '/' + rel stays
+    # rooted rather than becoming '//'.
+    prefixes: dict[int, str] = {}
+    for mp_id, mount in conn.execute("SELECT id, path FROM mountpoints"):
+        mount = "/" + os.path.normpath(mount).lstrip("/")
+        prefixes[mp_id] = "" if mount == "/" else mount
+    rows = conn.execute("SELECT mountpoint_id, rel_path, mode FROM files")
+    for mp_id, rel, mode in rows:
+        path = prefixes[mp_id] + "/" + rel
+        if "/." in path or "//" in path or path.endswith("/"):
+            # normpath keeps a leading '//' (POSIX leaves it
+            # implementation-defined); collapse it so / is never a parent.
+            path = "/" + os.path.normpath(path).lstrip("/")
+        d, _, name = path.rpartition("/")
+        if search(name):
             matches[path] = (False, mode)
         # Walk up until an ancestor already seen: everything above it was
-        # handled by whichever row first reached it.
-        d = os.path.dirname(path)
-        while d != os.path.dirname(d) and d not in seen_dirs:
+        # handled by whichever row first reached it. d == '' is the root,
+        # which is never reported.
+        while d and d not in seen_dirs:
             seen_dirs.add(d)
-            if pattern.search(os.path.basename(d)):
+            up, _, name = d.rpartition("/")
+            if search(name):
                 matches.setdefault(d, (True, None))
-            d = os.path.dirname(d)
+            d = up
 
 
 def main(argv: list[str] | None = None) -> int:
