@@ -8,13 +8,24 @@ dedupe (delete redundant copies), dbmerge (combine per-volume databases).
 
 INSTALL
 
-    scripts/setup-venv.sh   once per machine: builds .venv, pip install -e .
-    pip install -e .        or, into an environment of your own
-    pipx install sumtag     end users
+From a checkout, pick one:
 
-Installed, each command is on PATH.  From a checkout without installing, run
-python3 -m sumtag, -m sumtag.grouper, -m sumtag.dedupe, -m sumtag.dbmerge --
-same code, same behavior.
+    scripts/setup-venv.sh   once per machine: builds .venv in the checkout
+                            with an editable install; then run
+                            .venv/bin/sumtag (or source .venv/bin/activate)
+    pipx install -e .       puts all four commands on PATH, isolated in a
+                            pipx-managed venv (first: apt install pipx;
+                            pipx ensurepath)
+
+Don't run pip against the system Python, with or without sudo: recent
+Debian/Ubuntu (and other PEP 668 distros) refuse it with "error:
+externally-managed-environment", and --break-system-packages risks the OS's
+own Python.  Plain pip install -e . is fine inside a venv you've activated.
+sumtag is not published on PyPI, so install from the checkout as above.
+
+From a checkout without installing, run python3 -m sumtag, -m sumtag.grouper,
+-m sumtag.dedupe, -m sumtag.dbmerge -- same code, same behavior (xxhash must
+be importable).
 
 SUMTAG -- stamp, verify, prune
 
