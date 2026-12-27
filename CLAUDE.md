@@ -265,7 +265,7 @@ The database accumulates rows for files that have since been deleted or moved �
 
 ## Experimental companion programs
 
-Installed commands that ship inside the `sumtag` package (`sumtag/grouper.py`, `sumtag/dedupe.py`, `sumtag/dbmerge.py`) with their own `console_scripts` entry points — `grouper`, `dedupe`, and `dbmerge` on `PATH`, exactly like `sumtag` itself (grouper/dedupe promoted 2026-07-16; they began as repo-root scripts outside the package; dbmerge added 2026-07-19 directly in the package). *First-class to invoke, still experimental in status* — the promotion changed how they are typed, not their maturity. From a source checkout, `python3 -m sumtag.grouper` / `python3 -m sumtag.dedupe` / `python3 -m sumtag.dbmerge` are the development equivalents, same as `python3 -m sumtag`. They are the "higher-level tooling" playground CLAUDE.md keeps pointing at: they consume the sumtag database and never compute a hash (grouper additionally never touches xattrs or file contents; dedupe reads xattrs for its trust vetoes and deletes files — see its section; dbmerge reads only databases and writes only its target database). Experimental status does not exempt a program from being documented here.
+Installed commands that ship inside the `sumtag` package (`sumtag/grouper.py`, `sumtag/dedupe.py`, `sumtag/dbmerge.py`, `sumtag/refind.py`) with their own `console_scripts` entry points — `grouper`, `dedupe`, `dbmerge`, and `refind` on `PATH`, exactly like `sumtag` itself (grouper/dedupe promoted 2026-07-16; they began as repo-root scripts outside the package; dbmerge added 2026-07-19 and refind 2026-12-27, both directly in the package). *First-class to invoke, still experimental in status* — the promotion changed how they are typed, not their maturity. From a source checkout, `python3 -m sumtag.grouper` / `python3 -m sumtag.dedupe` / `python3 -m sumtag.dbmerge` / `python3 -m sumtag.refind` are the development equivalents, same as `python3 -m sumtag`. They are the "higher-level tooling" playground CLAUDE.md keeps pointing at: they consume the sumtag database and never compute a hash (grouper additionally never touches xattrs or file contents; dedupe reads xattrs for its trust vetoes and deletes files — see its section; dbmerge reads only databases and writes only its target database; refind reads only the database, plus one `lstat` per result for its type indicator, and writes nothing). Experimental status does not exempt a program from being documented here.
 
 ### grouper
 
@@ -324,9 +324,16 @@ Commits are incremental (per completed stripe), so an interrupted `--pairs` keep
 - **`-n`/`--dry-run`** previews everything (`would merge`/`would replace`/`would drop`, per-mountpoint row counts) with no side effects: the target is opened read-only if present and not created if absent. `--progress` shows **one aggregate bar across all sources** — rows-merged/rows-total via the house `CountIndicator` (unit `rows`; the denominator is a cheap up-front `COUNT(*)` per source), all the usual conventions (2-second threshold, stderr-tty only, cleared on completion).
 - **Commits are per mountpoint**, so an interrupted run keeps completed mountpoints, counters only count committed work, and Ctrl-C prints the normal summary and exits 130. Exit codes are the house 0/1/2 with one honest wrinkle: `1` (target modified — or would be, under `-n`) is the *normal* successful merge, because replacement always rewrites; `0` (nothing to do) occurs only for empty sources; `2` = errors or a refusal. The summary block is the house style: `merge:` (rows, mountpoints, sources headline — prints even at zero), `replace:`/`drop:` when nonzero, `database:`, `sources:`.
 
-### query (planned)
+### refind
 
-A companion query program has been discussed but no code exists in the repo yet; this heading is the placeholder so it gets documented the moment it lands.
+`refind` (added 2026-12-27) is the first query program — deliberately tiny. `refind --database DB [--database DB …] REGEX` prints the full path of every file **and directory** the database(s) know whose **basename** matches `REGEX` (Python `re.search`, unanchored like `grep`; `-i`/`--ignore-case` ignores case). Only the final component is matched: a file is never reported because its *directory's* name matches — the directory itself is.
+
+- **`--database` is repeatable** (added 2026-12-27; before that a second `--database` silently replaced the first): the per-volume databases `dbmerge` would combine can be searched together without merging. Results form one sorted list, de-duplicated by path (a path recorded in two databases prints once; if one database has it as a file row and another only as a derived directory, the file row wins). Every database is opened and checked **before any is searched** — one missing or non-sumtag database is exit 2 with no output at all, never a partial listing that looks complete.
+- **Directories are derived**, exactly as `--prune-dirs` derives them: the schema has no directory table, so a directory is known iff it is an ancestor of at least one file row, and a directory with no stamped files anywhere beneath it is invisible. Each is reported once.
+- **Absolute paths are `normpath(mount_point + rel_path)`** — the normpath is what recomposes the macOS firmlink form (`/System/Volumes/Data` + `../../../Users/x/…` → `/Users/x/…`). Every ancestor of that path except `/` counts as a directory, including those above the mount point (`/Volumes/tank1` is findable as `tank1`).
+- **Output**: one absolute path per line, sorted the walker's way (casefolded, raw name as tie-break), with no summary block, so it pipes cleanly into other commands. Each path ends with an **`ls -F` type indicator** (`/` dir, `*` executable, `@` symlink, `|` FIFO, `=` socket, nothing for a plain file; same table as dedupe's `_ftype_indicator`) taken from one live `lstat` — the truth about what's there now. When the path can't be stat'd (drive unmounted, file gone) it falls back to database knowledge: `/` for a derived directory, `*` for a file whose `--locate`-populated `mode` has an execute bit, nothing otherwise. A missing drive must not cost the answer.
+- **Read-only**: each database is opened `mode=ro` and never created; refind never hashes, never reads an xattr, never writes.
+- **Exit codes are grep's, not the house 0/1/2** (chosen 2026-12-27, so `if refind …; then` works): `0` = at least one match, `1` = none, `2` = error (bad regex, missing or non-sumtag database); `130` on Ctrl-C. A broken pipe (`refind … | head`) exits quietly.
 
 ## Future work (designed-for, not built)
 
@@ -360,12 +367,13 @@ sumtag/
   grouper.py      # companion program; `grouper` entry point (see Experimental companion programs)
   dedupe.py       # companion program; `dedupe` entry point (see Experimental companion programs)
   dbmerge.py      # companion program; `dbmerge` entry point (see Experimental companion programs)
+  refind.py       # companion program; `refind` entry point (see Experimental companion programs)
 pyproject.toml
 ```
 
 ### Entry point
 
-Packaging is **setuptools** via `pyproject.toml`, declaring `console_scripts` entry points. On install, pip generates launchers named `sumtag`, `grouper`, `dedupe`, and `dbmerge` on `PATH` (each with a shebang pointing at the install environment's interpreter):
+Packaging is **setuptools** via `pyproject.toml`, declaring `console_scripts` entry points. On install, pip generates launchers named `sumtag`, `grouper`, `dedupe`, `dbmerge`, and `refind` on `PATH` (each with a shebang pointing at the install environment's interpreter):
 
 ```toml
 [build-system]
@@ -382,6 +390,7 @@ sumtag = "sumtag.cli:main"
 grouper = "sumtag.grouper:main"
 dedupe = "sumtag.dedupe:main"
 dbmerge = "sumtag.dbmerge:main"
+refind = "sumtag.refind:main"
 ```
 
 **Both invocation paths funnel through the same `sumtag.cli:main`** — there is no behavioral drift between development and installed use:
@@ -401,10 +410,10 @@ dbmerge = "sumtag.dbmerge:main"
 
 ### Man pages
 
-Each installed command has a man page under `man/` — `sumtag.1`, `grouper.1`, `dedupe.1` (added 2026-07-16 with the commands' promotion), `dbmerge.1` (added 2026-07-19) — and each page is kept in **three formats**, all committed:
+Each installed command has a man page under `man/` — `sumtag.1`, `grouper.1`, `dedupe.1` (added 2026-07-16 with the commands' promotion), `dbmerge.1` (added 2026-07-19), `refind.1` (added 2026-12-27) — and each page is kept in **three formats**, all committed:
 
 - **`.1`** — troff source, the source of truth. Edit this first for any CLI or behavior change.
-- **`.1.txt`** — plain-text rendering, regenerated with `MANWIDTH=80 man ./man/<page>.1 | col -b`. Caveat for `sumtag.1.txt` specifically: its original baseline predates that command and formats slightly differently (wrap points, bullet glyphs), so regenerate it wholesale only if the whole-file diff is acceptable — otherwise **hand-edit it to mirror the `.1` change** in its existing style, which is how it has been maintained so far. `grouper.1.txt`, `dedupe.1.txt`, and `dbmerge.1.txt` were generated by that exact command from the start, so wholesale regeneration is diff-stable for them.
+- **`.1.txt`** — plain-text rendering, regenerated with `MANWIDTH=80 man ./man/<page>.1 | col -b`. Caveat for `sumtag.1.txt` specifically: its original baseline predates that command and formats slightly differently (wrap points, bullet glyphs), so regenerate it wholesale only if the whole-file diff is acceptable — otherwise **hand-edit it to mirror the `.1` change** in its existing style, which is how it has been maintained so far. `grouper.1.txt`, `dedupe.1.txt`, and `dbmerge.1.txt` were generated by that exact command from the start, so wholesale regeneration is diff-stable for them. `refind.1.txt` and `refind.1.pdf` were first rendered on the machine without mandoc — the `.txt` with `LANG=C.UTF-8 MANWIDTH=80 man --nh --nj ./man/refind.1 | col -b` (groff; `--nh --nj` approximates mandoc's unhyphenated ragged-right output), the `.pdf` with `groff -man -Tps man/refind.1 | ps2pdf -` — so regenerating either with mandoc will produce a one-time whole-file diff.
 - **`.1.pdf`** — PDF rendering, regenerated wholesale each time the `.1` changes: `mandoc -T pdf man/<page>.1 > man/<page>.1.pdf` (kept per explicit user request, 2026-07-02).
 
 Whenever a `.1` file is edited, update its `.txt` and `.pdf` in the same change — the three formats are never allowed to drift.

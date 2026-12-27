@@ -1,6 +1,6 @@
 # Packaging for sumtag. Build backend: setuptools (see CLAUDE.md).
 # The console_scripts entry points generate the `sumtag`, `grouper`,
-# `dedupe`, and `dbmerge` commands on PATH.
+# `dedupe`, `dbmerge`, and `refind` commands on PATH.
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -19,6 +19,7 @@ sumtag = "sumtag.cli:main"
 grouper = "sumtag.grouper:main"
 dedupe = "sumtag.dedupe:main"
 dbmerge = "sumtag.dbmerge:main"
+refind = "sumtag.refind:main"
 
 [tool.setuptools]
 packages = ["sumtag"]

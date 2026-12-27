@@ -1,0 +1,150 @@
+.TH REFIND 1 "December 2026" "sumtag 0.1.0" "User Commands"
+.SH NAME
+refind \- find files and directories in a sumtag database by regular expression
+.SH SYNOPSIS
+.B refind
+.BI \-\-database " DB"
+.RB [ \-\-database
+.IR DB " ...]"
+.RB [ \-i ", " \-\-ignore\-case ]
+.I REGEX
+.SH DESCRIPTION
+.B refind
+prints the full path of every file and directory recorded in one or more
+.BR sumtag (1)
+databases whose
+.I basename
+matches
+.IR REGEX .
+The pattern is a Python regular expression, searched for anywhere in the
+name (as
+.BR grep (1)
+does), so
+.B linus
+matches
+.B linus.txt
+and
+.BR old\-linus ;
+anchor with
+.B ^
+and
+.B $
+to match a whole name. Only the final path component is matched: a file
+whose
+.I directory
+matches is not reported for that reason, though the directory itself is.
+.PP
+It is an experimental companion to
+.BR sumtag (1)
+and the first of its query programs. It never computes a checksum, never
+reads an extended attribute, and never writes anything: each database is
+opened read-only and is never created.
+.SH FILES AND DIRECTORIES
+Files are the rows of the database's files table. Directories are derived:
+the schema stores no directory table, so a directory is known exactly when
+it is an ancestor of at least one stamped file. A directory with no stamped
+files anywhere beneath it is invisible to
+.BR refind .
+Each matching directory is reported once, however many files lie beneath
+it.
+.PP
+A row's absolute path is its mount point joined with its recorded relative
+path, normalized \(em so the form
+.B sumtag
+records for a firmlinked macOS path (relative to
+.BR /System/Volumes/Data )
+recomposes to the path the user knows. Every ancestor of that path except
+.B /
+itself counts as a directory, including those above the mount point.
+.SH OPTIONS
+.TP
+.BI \-\-database " DB"
+A sumtag database to search. Required, and it must already exist. Repeat
+the option to search several databases as one \(em for instance the
+per-volume databases
+.BR dbmerge (1)
+would otherwise combine. Results from all of them form a single sorted
+list, and a path recorded in more than one database is printed once. Every
+database is opened and checked before any is searched, so one missing or
+unusable database is an error with no output at all, never a partial
+listing that looks complete.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Match without regard to case. An inline
+.B (?i)
+in the pattern does the same.
+.SH OUTPUT
+One absolute path per line on standard output, sorted case-insensitively
+(the raw name breaks ties) \(em the order
+.B sumtag
+itself walks a tree in. There is no summary block, so the output pipes
+cleanly into other commands.
+.PP
+Each path ends with an
+.B ls \-F
+style type indicator:
+.B /
+directory,
+.B *
+executable file,
+.B @
+symbolic link,
+.B |
+FIFO,
+.B =
+socket, and nothing for a plain file. The indicator comes from one
+.BR lstat (2)
+of the live path, so it describes what is there now (a stamped file since
+replaced by a symlink reads
+.BR @ ).
+When the path cannot be examined \(em the drive is not mounted, or the file
+has since been deleted \(em it falls back to what the database knows:
+.B /
+for a directory, and
+.B *
+for a file whose stored mode (populated by
+.BR "sumtag \-\-locate" )
+carries an execute bit.
+.SH EXIT STATUS
+.B refind
+follows
+.BR grep (1),
+not the 0/1/2 convention of the other sumtag programs, so that scripts can
+write
+.BR "if refind ...; then" .
+.TP
+.B 0
+At least one match was found.
+.TP
+.B 1
+No matches.
+.TP
+.B 2
+An error: an invalid regular expression, or a database that is missing or
+is not a sumtag database. Nothing is printed to standard output.
+.TP
+.B 130
+Interrupted (Ctrl-C).
+.SH EXAMPLES
+Find everything named for Linus, in either case of the first letter:
+.PP
+.EX
+refind \-\-database archive.sqlite \(aq[Ll]inus\(aq
+.EE
+.PP
+Find every DNG file, whatever the extension's case:
+.PP
+.EX
+refind \-\-database archive.sqlite \-i \(aq\e.dng$\(aq
+.EE
+.PP
+Search two per-volume databases at once:
+.PP
+.EX
+refind \-\-database tank1.sqlite \-\-database tank2.sqlite linus
+.EE
+.SH SEE ALSO
+.BR sumtag (1),
+.BR grouper (1),
+.BR dedupe (1),
+.BR dbmerge (1)
