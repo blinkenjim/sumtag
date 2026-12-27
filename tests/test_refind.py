@@ -22,6 +22,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+import unittest.mock
 
 from sumtag import refind
 from sumtag.store import _SCHEMA_SQL
@@ -219,6 +220,56 @@ class RefindTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(out, "")
         self.assertIn(junk, err)
+
+    def _tiny_chunks(self) -> contextlib.ExitStack:
+        """Force the parallel path on a tiny corpus: 3-rowid chunks, no
+        size threshold. Chunking happens in the parent, so patching the
+        parent's module is enough even under forkserver."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(unittest.mock.patch.object(refind, "CHUNK_ROWS", 3))
+        stack.enter_context(
+            unittest.mock.patch.object(refind, "PARALLEL_MIN_ROWS", 0))
+        return stack
+
+    def test_parallel_matches_serial(self) -> None:
+        db2 = os.path.join(self.tmp, "db2.sqlite")
+        # Directories spanning chunk boundaries, a file row in one database
+        # shadowing a derived directory in the other (both orders), and the
+        # same path in two databases.
+        _make_db(self.db, {"/Volumes/tank1": [
+            (f"linus/d{i}/linus-{i}",) for i in range(10)] + [
+            ("shadow/linus/x",), ("both/linus.c",)]})
+        _make_db(db2, {"/Volumes/tank1": [
+            ("shadow/linus", stat.S_IFREG | 0o755), ("both/linus.c",),
+            ("z/linus/q",)]})
+        for order in ([self.db, db2], [db2, self.db]):
+            argv = [a for db in order for a in ("--database", db)]
+            serial = _run(argv + ["--jobs", "1", "linus"])
+            with self._tiny_chunks(), unittest.mock.patch.object(
+                    refind, "_search_parallel",
+                    wraps=refind._search_parallel) as spy:
+                parallel = _run(argv + ["--jobs", "3", "linus"])
+            spy.assert_called_once()  # the workers really ran
+            self.assertGreater(len(spy.call_args.args[0]), 3)  # many chunks
+            self.assertEqual(serial[0], 0)
+            self.assertEqual(parallel, serial)
+            self.assertIn("/Volumes/tank1/shadow/linus*", serial[1])
+
+    def test_parallel_no_match_and_empty_database(self) -> None:
+        empty = os.path.join(self.tmp, "empty.sqlite")
+        _make_db(empty, {})
+        _make_db(self.db, {"/Volumes/tank1": [(f"f{i}",) for i in range(7)]})
+        with self._tiny_chunks():
+            self.assertEqual(
+                _run(["--database", empty, "--database", self.db,
+                      "--jobs", "2", "zzz"]), (1, "", ""))
+
+    def test_jobs_must_be_positive(self) -> None:
+        _make_db(self.db, {"/Volumes/tank1": [("a",)]})
+        with self.assertRaises(SystemExit) as cm, \
+                contextlib.redirect_stderr(io.StringIO()):
+            refind.main(["--database", self.db, "--jobs", "0", "a"])
+        self.assertEqual(cm.exception.code, 2)
 
     def test_no_match_exits_1(self) -> None:
         _make_db(self.db, {"/Volumes/tank1": [("a",)]})

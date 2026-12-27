@@ -7,6 +7,8 @@ refind \- find files and directories in a sumtag database by regular expression
 .RB [ \-\-database
 .IR DB " ...]"
 .RB [ \-i ", " \-\-ignore\-case ]
+.RB [ \-\-jobs
+.IR N ]
 .I REGEX
 .SH DESCRIPTION
 .B refind
@@ -73,6 +75,28 @@ listing that looks complete.
 Match without regard to case. An inline
 .B (?i)
 in the pattern does the same.
+.TP
+.BI \-\-jobs " N"
+Search with
+.I N
+worker processes (default: all CPUs);
+.B \-\-jobs 1
+searches in a single process. See
+.BR PERFORMANCE .
+.SH PERFORMANCE
+No index can answer a regular expression over basenames, so every row of
+every database is read. At archive scale the cost is Python's per-row work,
+not SQLite's reading, so
+.B refind
+splits each database into ranges of rows and searches them in parallel,
+each worker opening the database read-only for itself; only matches travel
+back. The results are folded together in a fixed order, so the output is
+identical at any
+.B \-\-jobs
+value. A small search (under a million rows in all) runs in a single
+process regardless, since starting workers would cost more than it saves.
+On a 44.7-million-row, four-database corpus, the parallel search took about
+4 seconds, against about 42 in a single process.
 .SH OUTPUT
 One absolute path per line on standard output, sorted case-insensitively
 (the raw name breaks ties) \(em the order

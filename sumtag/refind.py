@@ -37,6 +37,22 @@ unmounted, file since deleted) it falls back to what the database knows --
 '/' for a derived directory, '*' for a file whose --locate-populated mode
 carries an execute bit -- because a missing drive must not cost the answer.
 
+The search is parallel (added 2026-12-27): every row must be read -- no
+index can answer a regex over basenames -- and at archive scale the cost is
+Python's per-row floor (~1us a row; 44.7M rows took 42s serially), not
+SQLite's scan. So each database's rowid range is cut into chunks of
+CHUNK_ROWS, scanned by --jobs worker processes (default: all CPUs), each
+opening the database read-only itself; only the matches cross back. The
+parent folds the chunks in submission order with find's own precedence
+(a file row overwrites, a derived directory never does), so the output is
+identical at any --jobs value. Workers keep a seen-directories set per
+chunk only, so memory falls too: the serial path's set of every directory
+in the corpus (~2.7GB for 44.7M rows) is never built. Below
+PARALLEL_MIN_ROWS in total, or with --jobs 1, the search runs serially in
+process -- startup would cost more than it saves. Workers ignore SIGINT;
+Ctrl-C is the parent's, which cancels pending chunks and exits 130 once the
+running ones (each a fraction of a second) finish.
+
 Exit status is grep's, deliberately not the house 0/1/2 (chosen
 2026-12-27, so scripts can write `if refind ...; then`): 0 = at least one
 match, 1 = no matches, 2 = an error (bad regex, missing or non-sumtag
@@ -46,6 +62,7 @@ Usage:
     refind --database archive.sqlite '[Ll]inus'
     refind --database archive.sqlite -i '\\.dng$'
     refind --database tank1.sqlite --database tank2.sqlite linus
+    refind --database archive.sqlite --jobs 4 linus
 """
 
 from __future__ import annotations
@@ -53,14 +70,27 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import sqlite3
 import stat
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 EXIT_MATCH = 0          # at least one match
 EXIT_NONE = 1           # no matches
 EXIT_ERRORS = 2         # errors (bad regex, unusable database)
 EXIT_INTERRUPTED = 130  # Ctrl-C (128 + SIGINT, the shell convention)
+
+#: Rowids per parallel chunk: about a third of a second of work, so chunks
+#: balance across workers and Ctrl-C is answered promptly, while dispatch
+#: and result pickling stay negligible.
+CHUNK_ROWS = 500_000
+
+#: Below this many rowids across all databases the serial search wins:
+#: worker startup would cost more than it saves.
+PARALLEL_MIN_ROWS = 1_000_000
+
+Matches = dict[str, tuple[bool, "int | None"]]
 
 
 def _mode_indicator(mode: int) -> str:
@@ -101,15 +131,17 @@ def _is_sumtag_db(conn: sqlite3.Connection) -> bool:
     return {"mountpoints", "files"} <= names
 
 
-def find(conn: sqlite3.Connection, pattern: re.Pattern,
-         matches: dict[str, tuple[bool, int | None]],
-         seen_dirs: set[str]) -> None:
-    """Add every matching path in one database to matches, as path ->
-    (is_dir, stored_mode). matches and seen_dirs are shared across all the
-    databases searched, so files and derived directories from every one
-    share one namespace and a path is reported once; if a path is somehow
-    both a file and a derived directory (the databases disagree about what
-    is there), the file row wins -- it is what a database stamped.
+def find(conn: sqlite3.Connection, pattern: re.Pattern, matches: Matches,
+         seen_dirs: set[str], lo: int | None = None,
+         hi: int | None = None) -> None:
+    """Add every matching path in one database -- or, given lo and hi, in
+    that inclusive rowid range of it -- to matches, as path -> (is_dir,
+    stored_mode). The serial search shares matches and seen_dirs across
+    all the databases searched, so files and derived directories from
+    every one share one namespace and a path is reported once; if a path is
+    somehow both a file and a derived directory (the databases disagree
+    about what is there), the file row wins -- it is what a database
+    stamped. The parallel search gets the same result through merge().
 
     This loop runs once per row -- tens of millions on a real archive -- so
     it avoids os.path (profiled 2026-12-27: dirname/join/normpath were ~85%
@@ -125,7 +157,9 @@ def find(conn: sqlite3.Connection, pattern: re.Pattern,
     for mp_id, mount in conn.execute("SELECT id, path FROM mountpoints"):
         mount = "/" + os.path.normpath(mount).lstrip("/")
         prefixes[mp_id] = "" if mount == "/" else mount
-    rows = conn.execute("SELECT mountpoint_id, rel_path, mode FROM files")
+    sql = "SELECT mountpoint_id, rel_path, mode FROM files"
+    rows = (conn.execute(sql) if lo is None else
+            conn.execute(sql + " WHERE rowid BETWEEN ? AND ?", (lo, hi)))
     for mp_id, rel, mode in rows:
         path = prefixes[mp_id] + "/" + rel
         if "/." in path or "//" in path or path.endswith("/"):
@@ -146,6 +180,76 @@ def find(conn: sqlite3.Connection, pattern: re.Pattern,
             d = up
 
 
+def merge(matches: Matches, found: Matches) -> None:
+    """Fold one chunk's matches in with find's own precedence: a file row
+    overwrites, a derived directory never does. Folded in submission order
+    (databases as given, rowids ascending), this reproduces the serial
+    search's result exactly."""
+    for path, entry in found.items():
+        if entry[0]:
+            matches.setdefault(path, entry)
+        else:
+            matches[path] = entry
+
+
+# Per-worker-process connection cache: a worker opens each database once,
+# however many of its chunks it is handed.
+_worker_conns: dict[str, sqlite3.Connection] = {}
+
+
+def _worker_init() -> None:
+    # Ctrl-C reaches the whole process group; it is the parent's to handle.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def _scan_chunk(db: str, pattern: re.Pattern, lo: int, hi: int) -> Matches:
+    conn = _worker_conns.get(db)
+    if conn is None:
+        conn = _worker_conns[db] = sqlite3.connect(f"file:{db}?mode=ro",
+                                                   uri=True)
+    found: Matches = {}
+    find(conn, pattern, found, set(), lo, hi)
+    return found
+
+
+def _chunks(conns: list[tuple[str, sqlite3.Connection]]
+            ) -> list[tuple[str, int, int]]:
+    """(db, lo, hi) inclusive rowid ranges covering every files row, in
+    database order. Rowid bounds are instant (the table's own b-tree); a
+    range left sparse by deleted rows is just a cheaper chunk."""
+    chunks = []
+    for db, conn in conns:
+        lo, hi = conn.execute(
+            "SELECT min(rowid), max(rowid) FROM files").fetchone()
+        if lo is None:
+            continue
+        for start in range(lo, hi + 1, CHUNK_ROWS):
+            chunks.append((db, start, min(start + CHUNK_ROWS - 1, hi)))
+    return chunks
+
+
+def _search_parallel(chunks: list[tuple[str, int, int]],
+                     pattern: re.Pattern, jobs: int,
+                     matches: Matches) -> str | None:
+    """Scan every chunk across worker processes, merging in submission
+    order. Returns an error message, or None."""
+    with ProcessPoolExecutor(max_workers=min(jobs, len(chunks)),
+                             initializer=_worker_init) as ex:
+        futs = [ex.submit(_scan_chunk, db, pattern, lo, hi)
+                for db, lo, hi in chunks]
+        try:
+            for fut, (db, _, _) in zip(futs, chunks):
+                try:
+                    merge(matches, fut.result())
+                except sqlite3.DatabaseError as e:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    return f"{db}: {e}"
+        except KeyboardInterrupt:
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="refind",
@@ -159,10 +263,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-i", "--ignore-case", dest="ignore_case",
                         action="store_true",
                         help="match without regard to case")
+    parser.add_argument("--jobs", type=int, metavar="N",
+                        default=os.cpu_count() or 1,
+                        help="worker processes for the search (default: all "
+                             "CPUs); 1 disables multiprocessing")
     parser.add_argument("regex", metavar="REGEX",
                         help="Python regular expression, searched for "
                              "anywhere in each basename")
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
 
     try:
         pattern = re.compile(args.regex,
@@ -190,14 +300,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"refind: {db}: {e}", file=sys.stderr)
                 return EXIT_ERRORS
 
-        matches: dict[str, tuple[bool, int | None]] = {}
-        seen_dirs: set[str] = set()
-        for db, conn in conns:
-            try:
-                find(conn, pattern, matches, seen_dirs)
-            except sqlite3.DatabaseError as e:
-                print(f"refind: {db}: {e}", file=sys.stderr)
+        matches: Matches = {}
+        chunks = _chunks(conns) if args.jobs > 1 else []
+        span = sum(hi - lo + 1 for _, lo, hi in chunks)
+        if span >= PARALLEL_MIN_ROWS:
+            err = _search_parallel(chunks, pattern, args.jobs, matches)
+            if err is not None:
+                print(f"refind: {err}", file=sys.stderr)
                 return EXIT_ERRORS
+        else:
+            seen_dirs: set[str] = set()
+            for db, conn in conns:
+                try:
+                    find(conn, pattern, matches, seen_dirs)
+                except sqlite3.DatabaseError as e:
+                    print(f"refind: {db}: {e}", file=sys.stderr)
+                    return EXIT_ERRORS
         for path in sorted(matches, key=lambda p: (p.casefold(), p)):
             is_dir, mode = matches[path]
             print(path + _indicator(path, is_dir, mode))

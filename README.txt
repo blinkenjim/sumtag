@@ -93,7 +93,7 @@ two may record the same one.  --progress shows one bar across all sources.
 
 REFIND -- find files and directories by name
 
-    refind --database DB [--database DB...] [-i] REGEX
+    refind --database DB [--database DB...] [-i] [--jobs N] REGEX
     refind --database db.sqlite '[Ll]inus'
     refind --database vol1.sqlite --database vol2.sqlite -i '\.dng$'
 
@@ -101,6 +101,7 @@ Prints the full path of everything whose basename matches the Python regex
 (searched anywhere in the name; -i ignores case), sorted, with an ls -F mark:
 / directory, * executable, @ symlink.  Directories are known only through the
 stamped files beneath them.  Read-only; works with the drive unmounted.
+Searches in parallel (--jobs N workers, default all CPUs; --jobs 1 serial).
 
 EXIT STATUS
     0 nothing to report; 1 found something (corruption, stale rows,
