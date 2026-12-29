@@ -5,8 +5,8 @@ NAME
        expression
 
 SYNOPSIS
-       refind --database DB [--database DB ...]	 [-i, --ignore-case] [--jobs N]
-       REGEX
+       refind --database DB [--database DB ...]	 [-i, --ignore-case] [-p,
+       --plain] [--jobs N] REGEX
 
 DESCRIPTION
        refind prints the full path of every file and directory recorded in one
@@ -50,6 +50,11 @@ OPTIONS
 	      Match without regard to case. An inline (?i) in the pattern does
 	      the same.
 
+       -p, --plain
+	      Print bare paths, with no ls -F style type indicator (see
+	      OUTPUT).	This also skips the lstat(2) each result would
+	      otherwise cost.
+
        --jobs N
 	      Search with N worker processes (default: all CPUs); --jobs 1
 	      searches in a single process. See PERFORMANCE.
@@ -81,6 +86,9 @@ OUTPUT
        database knows: / for a directory, and * for a file whose stored mode
        (populated by sumtag --locate) carries an execute bit.
 
+       With -p, no indicator is added and no path is examined; each line is the
+       bare path.
+
 EXIT STATUS
        refind follows grep(1), not the 0/1/2 convention of the other sumtag
        programs, so that scripts can write if refind ...; then.
@@ -107,6 +115,10 @@ EXAMPLES
        Search two per-volume databases at once:
 
        refind --database tank1.sqlite --database tank2.sqlite linus
+
+       List the matches as bare paths, for a script or another program:
+
+       refind --database archive.sqlite -p linus
 
 SEE ALSO
        sumtag(1), grouper(1), dedupe(1), dbmerge(1)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """refind -- regular-expression find over a sumtag database.
 
-refind --database DB [--database DB ...] REGEX prints the full path of
+refind --database DB [--database DB ...] [-i] [-p] REGEX prints the full path of
 every file and directory the database(s) know whose BASENAME matches REGEX (Python re.search, so the
 pattern may match anywhere in the name, grep-style; -i ignores case). It is
 the first query companion to sumtag: it consumes the database and never
@@ -36,6 +36,8 @@ truth about what is there now; when the path cannot be stat'd (drive
 unmounted, file since deleted) it falls back to what the database knows --
 '/' for a derived directory, '*' for a file whose --locate-populated mode
 carries an execute bit -- because a missing drive must not cost the answer.
+-p/--plain (added 2026-12-28) drops the indicator: bare paths, and no lstat
+per result at all.
 
 The search is parallel (added 2026-12-27): every row must be read -- no
 index can answer a regex over basenames -- and at archive scale the cost is
@@ -63,6 +65,7 @@ Usage:
     refind --database archive.sqlite -i '\\.dng$'
     refind --database tank1.sqlite --database tank2.sqlite linus
     refind --database archive.sqlite --jobs 4 linus
+    refind --database archive.sqlite -p linus
 """
 
 from __future__ import annotations
@@ -263,6 +266,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-i", "--ignore-case", dest="ignore_case",
                         action="store_true",
                         help="match without regard to case")
+    parser.add_argument("-p", "--plain", action="store_true",
+                        help="print bare paths, without the ls -F style "
+                             "type indicator")
     parser.add_argument("--jobs", type=int, metavar="N",
                         default=os.cpu_count() or 1,
                         help="worker processes for the search (default: all "
@@ -318,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
                     return EXIT_ERRORS
         for path in sorted(matches, key=lambda p: (p.casefold(), p)):
             is_dir, mode = matches[path]
-            print(path + _indicator(path, is_dir, mode))
+            print(path if args.plain else path + _indicator(path, is_dir, mode))
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     except BrokenPipeError:

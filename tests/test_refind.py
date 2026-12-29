@@ -175,6 +175,28 @@ class RefindTest(unittest.TestCase):
             f"{root}/linusdir/linus.sh*",
             f"{root}/linusdir/linus.txt"])
 
+    def test_plain_omits_indicators(self) -> None:
+        root = os.path.join(self.tmp, "vol")
+        os.makedirs(os.path.join(root, "linusdir"))
+        p = os.path.join(root, "linusdir", "linus.sh")
+        with open(p, "w"):
+            pass
+        os.chmod(p, 0o755)
+        os.symlink("linus.sh", os.path.join(root, "linusdir", "linus.lnk"))
+        _make_db(self.db, {
+            root: [("linusdir/linus.sh",), ("linusdir/linus.lnk",)],
+            # Offline: the stored-mode fallback is suppressed too.
+            "/Volumes/tank1": [("bin/run-linus", stat.S_IFREG | 0o755)]})
+        for flag in ("-p", "--plain"):
+            code, out, _ = _run(["--database", self.db, flag, "linus"])
+            self.assertEqual(code, 0)
+            self.assertEqual(out.splitlines(), sorted([
+                f"{root}/linusdir",
+                f"{root}/linusdir/linus.lnk",
+                f"{root}/linusdir/linus.sh",
+                "/Volumes/tank1/bin/run-linus"],
+                key=lambda s: (s.casefold(), s)))
+
     def test_multiple_databases_merge_into_one_sorted_list(self) -> None:
         db2 = os.path.join(self.tmp, "db2.sqlite")
         _make_db(self.db, {"/Volumes/tank1": [("linus/b",), ("zz-linus",)]})

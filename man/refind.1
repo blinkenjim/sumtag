@@ -7,6 +7,7 @@ refind \- find files and directories in a sumtag database by regular expression
 .RB [ \-\-database
 .IR DB " ...]"
 .RB [ \-i ", " \-\-ignore\-case ]
+.RB [ \-p ", " \-\-plain ]
 .RB [ \-\-jobs
 .IR N ]
 .I REGEX
@@ -76,6 +77,15 @@ Match without regard to case. An inline
 .B (?i)
 in the pattern does the same.
 .TP
+.BR \-p ", " \-\-plain
+Print bare paths, with no
+.B ls \-F
+style type indicator (see
+.BR OUTPUT ).
+This also skips the
+.BR lstat (2)
+each result would otherwise cost.
+.TP
 .BI \-\-jobs " N"
 Search with
 .I N
@@ -129,6 +139,10 @@ for a directory, and
 for a file whose stored mode (populated by
 .BR "sumtag \-\-locate" )
 carries an execute bit.
+.PP
+With
+.BR \-p ,
+no indicator is added and no path is examined; each line is the bare path.
 .SH EXIT STATUS
 .B refind
 follows
@@ -166,6 +180,12 @@ Search two per-volume databases at once:
 .PP
 .EX
 refind \-\-database tank1.sqlite \-\-database tank2.sqlite linus
+.EE
+.PP
+List the matches as bare paths, for a script or another program:
+.PP
+.EX
+refind \-\-database archive.sqlite \-p linus
 .EE
 .SH SEE ALSO
 .BR sumtag (1),
