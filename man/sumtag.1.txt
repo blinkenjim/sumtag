@@ -324,6 +324,16 @@ RUN SUMMARY
        only files whose work had already completed. The process then exits 130
        (128 + SIGINT, the shell convention).
 
+       A database error that stops the run -- most often the disk holding the
+       database filling up -- is explained the same way, not with a
+       traceback: what failed, how many database rows it cost, and how to
+       recover. The summary then prints (its database line notes any rows not
+       saved) and the process exits 2. Stamping commits its database writes
+       every few seconds, so such a failure costs at most the last few seconds
+       of rows. Stamps already written to xattrs are never lost, and rerunning
+       the same command once space is freed writes the missing rows again
+       without re-hashing.
+
 EXIT STATUS
        Without --verify, --prune-dirs, or --prune-all, sumtag exits 0 on
        success and non-zero if an error prevented completion.

@@ -441,6 +441,18 @@ line, instead of a Python traceback; the counters cover only files whose work
 had already completed. The process then exits
 .B 130
 (128 + SIGINT, the shell convention).
+.PP
+A database error that stops the run \(em most often the disk holding the
+database filling up \(em is explained the same way, not with a traceback:
+what failed, how many database rows it cost, and how to recover. The summary
+then prints (its
+.B database
+line notes any rows not saved) and the process exits
+.BR 2 .
+Stamping commits its database writes every few seconds, so such a failure
+costs at most the last few seconds of rows. Stamps already written to xattrs
+are never lost, and rerunning the same command once space is freed writes the
+missing rows again without re-hashing.
 .SH EXIT STATUS
 Without
 .BR \-\-verify ", " \-\-prune\-dirs ", or " \-\-prune\-all ,

@@ -533,9 +533,27 @@ class SQLiteStore:
              int(s.no_ignore), s.created_at),
         )
 
-    def close(self) -> None:
+    def commit(self) -> None:
+        """Make every write so far durable. The stamping pass calls this
+        every COMMIT_SECONDS, so a failure (a full disk) costs at most the
+        writes since the last commit, never the whole run's."""
         self._conn.commit()
-        self._conn.close()
+
+    @property
+    def in_transaction(self) -> bool:
+        """Whether uncommitted writes are pending. False right after a
+        failed write means SQLite rolled the open transaction back itself
+        (it does on SQLITE_FULL), taking those writes with it."""
+        return self._conn.in_transaction
+
+    def close(self) -> None:
+        # The connection is released even when the final commit fails (a
+        # full disk can refuse it), so the error propagates without leaking
+        # the handle.
+        try:
+            self._conn.commit()
+        finally:
+            self._conn.close()
 
 
 def open_store(value: str, mode: str = "rwc"):

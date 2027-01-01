@@ -8,7 +8,9 @@ Ties together the I/O-free decision logic (:mod:`decide`) with the I/O edges
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
+import time
 from dataclasses import dataclass
 
 from stat import S_ISDIR, S_ISREG
@@ -20,6 +22,15 @@ EXIT_OK = 0
 EXIT_CORRUPTION = 1     # --verify: mismatches; --prune-dirs: stale dirs found
 EXIT_ERRORS = 2
 EXIT_INTERRUPTED = 130  # 128 + SIGINT, the shell convention for Ctrl-C
+
+# The stamping pass commits its database writes at most this many seconds
+# apart (added 2027-01-01). It used to commit only at the end of the run, so
+# a failure -- a full disk, on which SQLite rolls the open transaction back
+# -- cost every row the run had written. Time, not a file count, bounds the
+# loss: a slow hash and a burst of skips both lose at most a few seconds of
+# work, and the fsync each commit costs stays rare even in a directory of
+# tiny files.
+COMMIT_SECONDS = 5.0
 
 
 @dataclass
@@ -48,6 +59,8 @@ class RunStats:
     checked_files: int = 0  # --prune-all: files individually checked
     moved_dirs: int = 0     # --prune-dirs/-all: vanished dirs matched elsewhere
     moved_files: int = 0    # --prune-dirs/-all: file rows rewritten in place
+    db_uncommitted: int = 0  # stamping: database writes since the last commit
+    db_lost: int | None = None  # rows a database failure cost (None: no failure)
 
 
 class _Reporter:
@@ -122,7 +135,10 @@ def run(args) -> int:
 
     Catches Ctrl-C (KeyboardInterrupt) so an interrupted run ends with the
     same summary a completed run prints, not a Python traceback, and exits
-    EXIT_INTERRUPTED (130, the shell convention).
+    EXIT_INTERRUPTED (130, the shell convention). A database failure
+    (sqlite3.Error -- most urgently a full disk) is fatal to the run but
+    gets the same treatment: an explanation instead of a traceback, then
+    the summary, then EXIT_ERRORS.
     """
     rep = _Reporter(args)
     stats = RunStats()
@@ -132,11 +148,52 @@ def run(args) -> int:
     except KeyboardInterrupt:
         interrupted = True
         code = EXIT_INTERRUPTED
-        if args.progress and sys.stderr.isatty():
-            sys.stderr.write("\r\033[K")  # clear any live progress bar
-            sys.stderr.flush()
+        _clear_progress(args)
+    except sqlite3.Error as e:
+        code = EXIT_ERRORS
+        stats.errors += 1
+        _clear_progress(args)
+        _report_db_error(args, rep, stats, e)
     _print_summary(args, rep, stats, interrupted)
     return code
+
+
+def _clear_progress(args) -> None:
+    """Erase a live progress bar before a run-ending message prints."""
+    if args.progress and sys.stderr.isatty():
+        sys.stderr.write("\r\033[K")
+        sys.stderr.flush()
+
+
+def _report_db_error(args, rep: _Reporter, stats: RunStats,
+                     e: sqlite3.Error) -> None:
+    """Explain a fatal database error: what failed, what it cost, and --
+    for a full disk -- how to recover (added 2027-01-01, after a stamping
+    run died with a bare traceback when the disk holding its database
+    filled)."""
+    db = args.database or "database"
+    full = getattr(e, "sqlite_errorname", None) == "SQLITE_FULL"
+    if full:
+        rep.error(f"sumtag: {db}: database write failed: out of disk space")
+    else:
+        rep.error(f"sumtag: {db}: database error: {e}")
+    if stats.db_lost:
+        rows = "row" if stats.db_lost == 1 else "rows"
+        rep.error(f"sumtag: the last {stats.db_lost} database {rows}, written "
+                  f"since the last commit, were not saved; everything "
+                  f"committed earlier is intact")
+    stamping = not (args.verify or args.remove or args.prune_dirs
+                    or args.prune_all)
+    if stamping and stats.hashed:
+        rep.error("sumtag: every stamp already written to a file's xattr is "
+                  "intact")
+    if full:
+        hint = ("free space on the disk holding the database, then rerun the "
+                "same command")
+        if stamping:
+            hint += (": files already stamped are skipped, not re-hashed, "
+                     "and their rows are written again")
+        rep.error(f"sumtag: {hint}")
 
 
 def _dispatch(args, rep: _Reporter, stats: RunStats) -> int:
@@ -191,21 +248,33 @@ def _dispatch(args, rep: _Reporter, stats: RunStats) -> int:
             rep.error(f"sumtag: {e}")
             return EXIT_ERRORS
 
-    if args.prescan:
-        prescan = _prescan_stamp(roots, args, rep)
-        if store is not None:
-            store.save_prescan_summary(store_mod.PrescanSummary(
-                file_count=prescan[0], total_bytes=prescan[1],
-                roots=_normalized_roots(roots),
-                sum_mode=bool(args.sum), force=bool(args.force),
-                exclude=list(args.exclude), no_ignore=bool(args.no_ignore),
-                created_at=schema.now_iso()))
-
     try:
+        if args.prescan:
+            prescan = _prescan_stamp(roots, args, rep)
+            if store is not None:
+                store.save_prescan_summary(store_mod.PrescanSummary(
+                    file_count=prescan[0], total_bytes=prescan[1],
+                    roots=_normalized_roots(roots),
+                    sum_mode=bool(args.sum), force=bool(args.force),
+                    exclude=list(args.exclude), no_ignore=bool(args.no_ignore),
+                    created_at=schema.now_iso()))
         return _stamp(roots, args, rep, stats, store, prescan)
+    except sqlite3.Error:
+        # Record what the failure cost before the close below: if SQLite
+        # rolled the open transaction back (it does on a full disk), every
+        # write since the last commit went with it.
+        if store is not None:
+            stats.db_lost = (0 if store.in_transaction
+                             else stats.db_uncommitted)
+        raise
     finally:
         if store is not None:
-            store.close()
+            try:
+                store.close()
+            except sqlite3.Error:
+                # The final commit itself failed: its pending writes are lost.
+                stats.db_lost = stats.db_uncommitted
+                raise
 
 
 def _normalized_roots(roots) -> list[str]:
@@ -296,7 +365,10 @@ def _print_summary(args, rep: _Reporter, stats: RunStats, interrupted: bool) -> 
     if stats.errors:
         pairs.append(("errors", str(stats.errors)))
     if args.database:
-        pairs.append(("database", args.database))
+        db_line = args.database
+        if stats.db_lost:
+            db_line += f" ({stats.db_lost} row{'' if stats.db_lost == 1 else 's'} not saved)"
+        pairs.append(("database", db_line))
     pairs.append(("scanned", ", ".join(args.directories)))
 
     width = max(len(label) for label, _ in pairs) + 1  # +1 for the colon
@@ -448,6 +520,7 @@ def _stamp(roots, args, rep: _Reporter, stats: RunStats, store,
     hashed_index = 0
     bytes_so_far = 0
     prescan_count, prescan_bytes = prescan if prescan is not None else (0, 0)
+    last_commit = time.monotonic()
 
     for path in walk.iter_files(roots, respect_ignore=not args.no_ignore,
                                 exclude=args.exclude,
@@ -505,10 +578,19 @@ def _stamp(roots, args, rep: _Reporter, stats: RunStats, store,
                 stat_data = _stat_data(st) if need_stat else None
                 if meta is not None and meta.get("digests"):
                     _mirror(store, path, meta, st.st_ino, stat_data)
+                    stats.db_uncommitted += 1
                 elif need_stat:
                     mount, rel = store_mod.mount_relative(path)
                     mp_id = store.ensure_mountpoint(mount)
                     store.update_stat(mp_id, rel, stat_data)
+                    stats.db_uncommitted += 1
+                # Periodic commit: a failure costs at most COMMIT_SECONDS
+                # of writes, not the whole run's (see COMMIT_SECONDS).
+                now = time.monotonic()
+                if stats.db_uncommitted and now - last_commit >= COMMIT_SECONDS:
+                    store.commit()
+                    stats.db_uncommitted = 0
+                    last_commit = now
         except OSError as e:
             exit_code = EXIT_ERRORS
             stats.errors += 1
