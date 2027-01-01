@@ -1,0 +1,126 @@
+REFIND(1)			 User Commands			      REFIND(1)
+
+NAME
+       refind - find files and directories in a sumtag database by regular
+       expression
+
+SYNOPSIS
+       refind --database DB [--database DB ...]	 [-i, --ignore-case] [-p,
+       --plain] [--jobs N] REGEX
+
+DESCRIPTION
+       refind prints the full path of every file and directory recorded in one
+       or more sumtag(1) databases whose basename matches REGEX.  The pattern
+       is a Python regular expression, searched for anywhere in the name (as
+       grep(1) does), so linus matches linus.txt and old-linus; anchor with ^
+       and $ to match a whole name. Only the final path component is matched: a
+       file whose directory matches is not reported for that reason, though the
+       directory itself is.
+
+       It is an experimental companion to sumtag(1) and the first of its query
+       programs. It never computes a checksum, never reads an extended
+       attribute, and never writes anything: each database is opened read-only
+       and is never created.
+
+FILES AND DIRECTORIES
+       Files are the rows of the database's files table. Directories are
+       derived: the schema stores no directory table, so a directory is known
+       exactly when it is an ancestor of at least one stamped file. A directory
+       with no stamped files anywhere beneath it is invisible to refind.  Each
+       matching directory is reported once, however many files lie beneath it.
+
+       A row's absolute path is its mount point joined with its recorded
+       relative path, normalized — so the form sumtag records for a firmlinked
+       macOS path (relative to /System/Volumes/Data) recomposes to the path the
+       user knows. Every ancestor of that path except / itself counts as a
+       directory, including those above the mount point.
+
+OPTIONS
+       --database DB
+	      A sumtag database to search. Required, and it must already exist.
+	      Repeat the option to search several databases as one — for
+	      instance the per-volume databases dbmerge(1) would otherwise
+	      combine. Results from all of them form a single sorted list, and
+	      a path recorded in more than one database is printed once. Every
+	      database is opened and checked before any is searched, so one
+	      missing or unusable database is an error with no output at all,
+	      never a partial listing that looks complete.
+
+       -i, --ignore-case
+	      Match without regard to case. An inline (?i) in the pattern does
+	      the same.
+
+       -p, --plain
+	      Print bare paths, with no ls -F style type indicator (see
+	      OUTPUT).	This also skips the lstat(2) each result would
+	      otherwise cost.
+
+       --jobs N
+	      Search with N worker processes (default: all CPUs); --jobs 1
+	      searches in a single process. See PERFORMANCE.
+
+PERFORMANCE
+       No index can answer a regular expression over basenames, so every row of
+       every database is read. At archive scale the cost is Python's per-row
+       work, not SQLite's reading, so refind splits each database into ranges
+       of rows and searches them in parallel, each worker opening the database
+       read-only for itself; only matches travel back. The results are folded
+       together in a fixed order, so the output is identical at any --jobs
+       value. A small search (under a million rows in all) runs in a single
+       process regardless, since starting workers would cost more than it
+       saves.  On a 44.7-million-row, four-database corpus, the parallel search
+       took about 4 seconds, against about 42 in a single process.
+
+OUTPUT
+       One absolute path per line on standard output, sorted case-insensitively
+       (the raw name breaks ties) — the order sumtag itself walks a tree in.
+       There is no summary block, so the output pipes cleanly into other
+       commands.
+
+       Each path ends with an ls -F style type indicator: / directory, *
+       executable file, @ symbolic link, | FIFO, = socket, and nothing for a
+       plain file. The indicator comes from one lstat(2) of the live path, so
+       it describes what is there now (a stamped file since replaced by a
+       symlink reads @).  When the path cannot be examined — the drive is not
+       mounted, or the file has since been deleted — it falls back to what the
+       database knows: / for a directory, and * for a file whose stored mode
+       (populated by sumtag --locate) carries an execute bit.
+
+       With -p, no indicator is added and no path is examined; each line is the
+       bare path.
+
+EXIT STATUS
+       refind follows grep(1), not the 0/1/2 convention of the other sumtag
+       programs, so that scripts can write if refind ...; then.
+
+       0      At least one match was found.
+
+       1      No matches.
+
+       2      An error: an invalid regular expression, or a database that is
+	      missing or is not a sumtag database. Nothing is printed to
+	      standard output.
+
+       130    Interrupted (Ctrl-C).
+
+EXAMPLES
+       Find everything named for Linus, in either case of the first letter:
+
+       refind --database archive.sqlite '[Ll]inus'
+
+       Find every DNG file, whatever the extension's case:
+
+       refind --database archive.sqlite -i '\.dng$'
+
+       Search two per-volume databases at once:
+
+       refind --database tank1.sqlite --database tank2.sqlite linus
+
+       List the matches as bare paths, for a script or another program:
+
+       refind --database archive.sqlite -p linus
+
+SEE ALSO
+       sumtag(1), grouper(1), dedupe(1), dbmerge(1)
+
+sumtag 0.1.0			 December 2026			      REFIND(1)

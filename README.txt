@@ -1,10 +1,11 @@
 sumtag -- how to run the programs
 =================================
 
-Four commands ship here: sumtag, which stamps each file with an XXH3 checksum
-in the user.sumtag extended attribute, plus three experimental companions that
+Five commands ship here: sumtag, which stamps each file with an XXH3 checksum
+in the user.sumtag extended attribute, plus four experimental companions that
 read the database sumtag writes -- grouper (find near-identical directories),
-dedupe (delete redundant copies), dbmerge (combine per-volume databases).
+dedupe (delete redundant copies), dbmerge (combine per-volume databases),
+refind (find files and directories by name).
 
 INSTALL
 
@@ -13,7 +14,7 @@ From a checkout, pick one:
     scripts/setup-venv.sh   once per machine: builds .venv in the checkout
                             with an editable install; then run
                             .venv/bin/sumtag (or source .venv/bin/activate)
-    pipx install -e .       puts all four commands on PATH, isolated in a
+    pipx install -e .       puts all five commands on PATH, isolated in a
                             pipx-managed venv (first: apt install pipx;
                             pipx ensurepath)
 
@@ -24,8 +25,8 @@ own Python.  Plain pip install -e . is fine inside a venv you've activated.
 sumtag is not published on PyPI, so install from the checkout as above.
 
 From a checkout without installing, run python3 -m sumtag, -m sumtag.grouper,
--m sumtag.dedupe, -m sumtag.dbmerge -- same code, same behavior (xxhash must
-be importable).
+-m sumtag.dedupe, -m sumtag.dbmerge, -m sumtag.refind -- same code, same
+behavior (xxhash must be importable).
 
 SUMTAG -- stamp, verify, prune
 
@@ -90,11 +91,26 @@ DBMERGE -- one database from many
 Sources are read-only; each is authoritative for its own mountpoints, and no
 two may record the same one.  --progress shows one bar across all sources.
 
+REFIND -- find files and directories by name
+
+    refind --database DB [--database DB...] [-i] [-p] [--jobs N] REGEX
+    refind --database db.sqlite '[Ll]inus'
+    refind --database vol1.sqlite --database vol2.sqlite -i '\.dng$'
+
+Prints the full path of everything whose basename matches the Python regex
+(searched anywhere in the name; -i ignores case), sorted, with an ls -F mark:
+/ directory, * executable, @ symlink; -p prints bare paths instead.
+Directories are known only through the stamped files beneath them.
+Read-only; works with the drive unmounted.  Searches in parallel (--jobs N
+workers, default all CPUs; --jobs 1 serial).
+
 EXIT STATUS
     0 nothing to report; 1 found something (corruption, stale rows,
     duplicates, or a completed merge); 2 errors or refusal; 130 interrupted
-    -- Ctrl-C still prints the run summary.
+    -- Ctrl-C still prints the run summary.  refind alone follows grep:
+    0 matches found, 1 none, 2 error.
 
-MORE -- man ./man/sumtag.1, and grouper.1, dedupe.1, dbmerge.1 (.txt and .pdf
-renderings sit beside them); CLAUDE.md holds the design rationale.  Tests:
-.venv/bin/python -m tests.harness and -m unittest discover -s tests
+MORE -- man ./man/sumtag.1, and grouper.1, dedupe.1, dbmerge.1, refind.1
+(.txt and .pdf renderings sit beside them); CLAUDE.md holds the design
+rationale.  Tests: .venv/bin/python -m tests.harness and -m unittest discover
+-s tests
