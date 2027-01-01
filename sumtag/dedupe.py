@@ -9,7 +9,9 @@ cull-side file whose digest matches a file in the *corresponding* actual
 directory, regardless of name. Multiple culls are processed one after
 another against the same ACTUAL; the counters and summary aggregate across
 them, and ACTUAL is never modified by any of them.
-A directory left empty by this is removed on the way back up. What survives
+A directory left empty by this is removed on the way back up.
+--database is repeatable (see "Several databases" below), so ACTUAL and the
+culls may live in separately scanned per-volume databases. What survives
 in cull is therefore always a signpost: something unique, unknown, or
 suspicious is still in there. The cull root itself is never removed, even
 when empty -- it stays as a placeholder and a receipt of where the cull
@@ -101,10 +103,10 @@ Safety checks, all before anything is deleted:
       directory and neither nested inside the other (symlinks cannot
       disguise an overlap). Culls are not checked against each other -- two
       overlapping culls only cost redundant work, never the kept copy.
-    - The database must already exist (never created here) and must know
-      both roots: each root's live mount point must be recorded, with
-      file rows under the root -- an absent or elsewhere-mounted drive is
-      an error, not a mass match failure.
+    - Every database must already exist (never created here), and every
+      root must be known to exactly one of them: its live mount point
+      recorded, with file rows under the root -- an absent or
+      elsewhere-mounted drive is an error, not a mass match failure.
     - A candidate set spanning more than one digest algorithm is refused
       unless --allow-mixed: digests only compare within one algorithm, so
       mixed stamping makes duplicates silently survive (the CLAUDE.md
@@ -115,6 +117,32 @@ Safety checks, all before anything is deleted:
       "deleting the copy" would delete the only name. Same digest with
       same inode but DIFFERENT realpaths is a genuine hard link: safe to
       delete (the data keeps its actual-side name) and merely noted.
+
+Several databases (added 2027-01-01): --database may be repeated, so trees
+scanned into separate per-volume databases can be deduped without
+dbmerge. Each root -- ACTUAL and every CULL -- is served by the one
+database holding rows under it: its rows are read from that database, and
+a cull's kills are deleted from it, so every per-volume database stays
+current with no --prune-all afterwards. The rules:
+
+    - A root known to two databases is refused ("pass only one of them"):
+      they may disagree, one staler than the other, and deleting from one
+      would leave the other out of date -- dedupe never guesses (dbmerge's
+      partition rule). This also catches a merged database given alongside
+      the per-volume databases it was built from.
+    - The same database file given twice, under any spelling, is refused
+      (realpath).
+    - A database serving no root is warned about and not used: it puts
+      nothing at risk, but usually means a mistyped command.
+    - Every database is opened read-only to resolve the roots; under
+      --delete only the databases serving a CULL are reopened writable. A
+      database serving only ACTUAL is never writable.
+    - The mixed-algorithm refusal spans every root, whichever database
+      serves it. Commits stay per directory, and only the cull's database
+      is written in a directory, so no commit spans two databases.
+    - Mountpoint ids are per database, so anything comparing roots across
+      databases compares recorded mount PATHS (offline disjointness, the
+      offline shared-inode note), never ids.
 
 Arming model: a bare run is a full PREVIEW -- every would-delete,
 would-sweep, and would-rmdir printed, nothing touched, database opened
@@ -158,6 +186,9 @@ Usage:
                                                   #   (roots need not be
                                                   #   mounted)
     dedupe --database DB ACTUAL CULL --allow-mixed ...
+    dedupe --database A.sqlite --database C.sqlite ACTUAL CULL
+                                                  # trees scanned into
+                                                  #   separate databases
 """
 
 from __future__ import annotations
@@ -190,12 +221,23 @@ EXIT_INTERRUPTED = 130  # Ctrl-C (128 + SIGINT, the shell convention)
 class Db:
     """Thin read (and, armed, delete) access to the sumtag files table."""
 
-    def __init__(self, path: str, writable: bool) -> None:
+    def __init__(self, path: str, writable: bool = False) -> None:
         if not os.path.exists(path):
             raise FileNotFoundError(f"no such database: {path}")
+        self.path = path
+        self._open(writable)
+
+    def _open(self, writable: bool) -> None:
         mode = "rw" if writable else "ro"
-        self._conn = sqlite3.connect(f"file:{path}?mode={mode}", uri=True)
+        self._conn = sqlite3.connect(f"file:{self.path}?mode={mode}", uri=True)
         self._conn.row_factory = sqlite3.Row
+
+    def make_writable(self) -> None:
+        """Reopen read-write. Every database is opened read-only to resolve
+        the roots; only one serving a CULL under --delete is reopened, so a
+        database that serves only ACTUAL is never writable."""
+        self._conn.close()
+        self._open(True)
 
     def mountpoint_id(self, mount: str) -> int | None:
         row = self._conn.execute(
@@ -273,6 +315,7 @@ class Side:
     """
 
     def __init__(self, given: str, db: Db) -> None:
+        self.db = db
         self.given = given
         self.root = os.path.abspath(given)
         self.real = os.path.realpath(given)   # safety checks only
@@ -294,6 +337,7 @@ class Side:
         rowless one resolves to its best guess and fails the no-rows
         safety check with the usual message."""
         side = cls.__new__(cls)
+        side.db = db
         side.given = given
         side.root = os.path.abspath(given)
         side.real = side.root  # realpath needs the filesystem; unused here
@@ -354,10 +398,9 @@ def _ftype_indicator(path: str) -> str:
 class Run:
     """State for one dedupe pass: counters, the armed/preview switch, output."""
 
-    def __init__(self, args, db: Db, actual: Side, culls: list[Side]) -> None:
+    def __init__(self, args, actual: Side, culls: list[Side]) -> None:
         self.armed = args.delete
         self.offline = args.offline
-        self.db = db
         self.actual = actual
         self.culls = culls
         self.cull = culls[0]  # the cull currently being walked; the driver
@@ -490,8 +533,8 @@ def _sweep_and_rmdir(run: Run, dir_path: str, sweepables: list[str],
                 return False
             # A stamped ignorable (.DS_Store gets stamped like anything
             # else) leaves a row; deleting is a no-op when there is none.
-            run.db.delete_row(run.cull.mp_id,
-                              f"{dir_rel}/{name}" if dir_rel else name)
+            run.cull.db.delete_row(run.cull.mp_id,
+                                   f"{dir_rel}/{name}" if dir_rel else name)
         run.swept += 1
     if is_root:
         return False  # the placeholder rule: the cull root always survives
@@ -598,8 +641,8 @@ def process_pair(run: Run, walk_rel: str, is_root: bool = False) -> bool:
     # The actual side's witnesses: digest -> [(abs path, lstat)], verified
     # fresh; the stat rides along for the size and hard-link checks below.
     witnesses: dict[tuple[str, str], list[tuple[str, os.stat_result]]] = {}
-    for row in run.db.rows_in_dir(run.actual.mp_id,
-                                  run.actual.dir_rel(walk_rel)):
+    for row in run.actual.db.rows_in_dir(run.actual.mp_id,
+                                         run.actual.dir_rel(walk_rel)):
         path = os.path.join(run.actual.mount, row["rel_path"])
         try:
             st = os.lstat(path)
@@ -616,7 +659,7 @@ def process_pair(run: Run, walk_rel: str, is_root: bool = False) -> bool:
     # The flat comparison: cull-side real files against this directory's
     # witnesses. Ignorable names are exit business, not content.
     cull_rows = {os.path.basename(r["rel_path"]): r
-                 for r in run.db.rows_in_dir(run.cull.mp_id, c_dir_rel)}
+                 for r in run.cull.db.rows_in_dir(run.cull.mp_id, c_dir_rel)}
     sweepables = []
     for e in c_files:
         if e.name in IGNORABLE_NAMES:
@@ -677,7 +720,7 @@ def process_pair(run: Run, walk_rel: str, is_root: bool = False) -> bool:
                 run.errors += 1
                 blockers += 1
                 continue
-            run.db.delete_row(run.cull.mp_id, row["rel_path"])
+            run.cull.db.delete_row(run.cull.mp_id, row["rel_path"])
         run.deleted += 1
         run.deleted_bytes += st.st_size
 
@@ -688,7 +731,9 @@ def process_pair(run: Run, walk_rel: str, is_root: bool = False) -> bool:
             blockers += 1
 
     if run.armed:
-        run.db.commit()  # per directory, so an interrupted run keeps its kills
+        # Per directory, so an interrupted run keeps its kills. Only the
+        # cull's database is ever written, so no commit spans two databases.
+        run.cull.db.commit()
 
     if blockers:
         return False
@@ -713,14 +758,14 @@ def offline_pass(run: Run) -> None:
     size comparison where --locate populated sizes on both sides, and a
     shared-inode note."""
     by_dir: dict[str, list[sqlite3.Row]] = {}
-    for row in run.db.rows_under(run.cull.mp_id, run.cull.base_rel):
+    for row in run.cull.db.rows_under(run.cull.mp_id, run.cull.base_rel):
         by_dir.setdefault(os.path.dirname(row["rel_path"]), []).append(row)
     base = run.cull.base_rel
     for d in sorted(by_dir):
         walk_rel = d[len(base):].lstrip("/") if base else d
         witnesses: dict[tuple[str, str], list[sqlite3.Row]] = {}
-        for arow in run.db.rows_in_dir(run.actual.mp_id,
-                                       run.actual.dir_rel(walk_rel)):
+        for arow in run.actual.db.rows_in_dir(run.actual.mp_id,
+                                              run.actual.dir_rel(walk_rel)):
             witnesses.setdefault((arow["algo"], arow["digest"]),
                                  []).append(arow)
         for row in sorted(by_dir[d], key=lambda r: r["rel_path"]):
@@ -738,7 +783,10 @@ def offline_pass(run: Run) -> None:
                          f"{sizes[0]}); kept")
                 run.errors += 1
                 continue
-            if run.actual.mp_id == run.cull.mp_id and \
+            # Inode numbers only compare within one filesystem. Compare the
+            # recorded mount PATHS, not ids: mountpoint ids are per database,
+            # and two databases can both number their first mount 1.
+            if run.actual.mount == run.cull.mount and \
                     any(m["inode"] == row["inode"] for m in matches):
                 run.warn(f"{path}: same recorded inode as its witness; a "
                          f"live run decides hard link (delete) vs alias "
@@ -753,9 +801,96 @@ def offline_pass(run: Run) -> None:
 
 # --- Safety checks and CLI ---------------------------------------------------
 
-def _safety_checks(args) -> tuple[Db, Side, list[Side]] | str:
+def _open_dbs(args) -> list[Db] | str:
+    """Open every --database read-only (writability comes later, once it is
+    known which databases serve a CULL). The same file given twice, under
+    any spelling, is refused -- checked under realpath, dbmerge's idiom."""
+    seen: dict[str, str] = {}
+    for path in args.databases:
+        rp = os.path.realpath(path)
+        if rp in seen:
+            return f"{path}: same database as {seen[rp]}; give it only once"
+        seen[rp] = path
+    dbs: list[Db] = []
+    try:
+        for path in args.databases:
+            dbs.append(Db(path))
+    except (FileNotFoundError, sqlite3.OperationalError) as e:
+        for db in dbs:
+            db.close()
+        return str(e)
+    return dbs
+
+
+def _resolve(given: str, label: str, dbs: list[Db],
+             offline: bool) -> Side | str:
+    """Find the one database that serves a root: the one holding rows under
+    it. A root no database knows is refused (scan it first); a root two
+    databases know is refused too -- they may disagree (one staler), and
+    deleting from one would leave the other out of date, so dedupe never
+    guesses (added 2027-01-01, dbmerge's partition rule)."""
+    serving: list[Side] = []
+    best: Side | None = None
+    for db in dbs:
+        side = Side.offline(given, db) if offline else Side(given, db)
+        if side is None:
+            continue
+        if best is None:
+            best = side
+        if side.mp_id is not None and db.count_under(side.mp_id,
+                                                     side.base_rel):
+            serving.append(side)
+    if len(serving) > 1:
+        names = ", ".join(s.db.path for s in serving)
+        return (f"{given}: this {label} root is known to more than one "
+                f"database ({names}); pass only one of them")
+    if serving:
+        return serving[0]
+    if best is None:  # offline, and no database has a stored mountpoint
+        return (f"{given}: no stored mountpoint contains this {label} root; "
+                f"spell it as sumtag recorded it")
+    where = "" if len(dbs) == 1 else f" in any of the {len(dbs)} databases"
+    return (f"{given}: no database rows under this {label} root (mounted at "
+            f"{best.mount}){where}; scan it with sumtag first")
+
+
+def _bind(args, dbs: list[Db],
+          offline: bool) -> tuple[Side, list[Side]] | str:
+    """Resolve ACTUAL and every CULL to their serving databases, then the
+    mixed-algorithm refusal across all of them. Databases that serve no
+    root are warned about, closed, and dropped from ``dbs`` (they put
+    nothing at risk, but usually mean a mistyped command)."""
+    actual = _resolve(args.actual, "ACTUAL", dbs, offline)
+    if isinstance(actual, str):
+        return actual
+    culls: list[Side] = []
+    for given in args.cull:
+        cull = _resolve(given, "CULL", dbs, offline)
+        if isinstance(cull, str):
+            return cull
+        culls.append(cull)
+
+    algos: set[str] = set()
+    for side in [actual, *culls]:
+        algos |= side.db.algos_under(side.mp_id, side.base_rel)
+    if len(algos) > 1 and not args.allow_mixed:
+        return (f"mixed digest algorithms under these roots "
+                f"({', '.join(sorted(algos))}): cross-algorithm duplicates "
+                f"cannot match and would silently survive; pass "
+                f"--allow-mixed to proceed anyway")
+
+    used = {id(side.db) for side in [actual, *culls]}
+    for db in [d for d in dbs if id(d) not in used]:
+        print(f"dedupe: {db.path}: holds no rows under any given root; "
+              f"not used", file=sys.stderr)
+        db.close()
+        dbs.remove(db)
+    return actual, culls
+
+
+def _safety_checks(args) -> tuple[list[Db], Side, list[Side]] | str:
     """Everything that must hold before a single byte is at risk.
-    Returns (db, actual, culls) or an error message.
+    Returns (dbs, actual, culls) or an error message.
 
     ACTUAL is checked disjoint from *every* cull -- the one guarantee that
     matters, since a cull that is (or contains, or is contained by) ACTUAL
@@ -773,82 +908,73 @@ def _safety_checks(args) -> tuple[Db, Side, list[Side]] | str:
         if os.path.commonpath([ra, rc]) in (ra, rc):
             return f"ACTUAL and CULL {given} overlap (one contains the other)"
 
-    try:
-        db = Db(args.database, writable=args.delete)
-    except (FileNotFoundError, sqlite3.OperationalError) as e:
-        return str(e)
-
-    actual = Side(args.actual, db)
-    culls = [Side(c, db) for c in args.cull]
-    err = _knows_roots(db, actual, culls, args.allow_mixed)
-    if err is not None:
-        db.close()
-        return err
-    return db, actual, culls
-
-
-def _knows_roots(db: Db, actual: Side, culls: list[Side],
-                 allow_mixed: bool) -> str | None:
-    """The tail both safety paths share: the database must hold rows under
-    every root, under one digest algorithm unless --allow-mixed. The
-    algorithm check spans the union of ACTUAL and all culls -- a cull
-    stamped under a different algorithm from ACTUAL would silently witness
-    nothing, exactly the mixed-algorithm hazard."""
-    algos: set[str] = set()
-    for side, label in [(actual, "ACTUAL")] + [(c, "CULL") for c in culls]:
-        if side.mp_id is None or \
-                db.count_under(side.mp_id, side.base_rel) == 0:
-            return (f"{side.given}: no database rows under this {label} root "
-                    f"(mounted at {side.mount}); scan it with sumtag first")
-        algos |= db.algos_under(side.mp_id, side.base_rel)
-    if len(algos) > 1 and not allow_mixed:
-        return (f"mixed digest algorithms under these roots "
-                f"({', '.join(sorted(algos))}): cross-algorithm duplicates "
-                f"cannot match and would silently survive; pass "
-                f"--allow-mixed to proceed anyway")
-    return None
+    dbs = _open_dbs(args)
+    if isinstance(dbs, str):
+        return dbs
+    bound = _bind(args, dbs, offline=False)
+    if isinstance(bound, str):
+        for db in dbs:
+            db.close()
+        return bound
+    actual, culls = bound
+    if args.delete:
+        # Only a database serving a CULL is ever written; one that serves
+        # only ACTUAL stays read-only even armed.
+        for db in {id(c.db): c.db for c in culls}.values():
+            db.make_writable()
+    return dbs, actual, culls
 
 
-def _offline_checks(args) -> tuple[Db, Side, list[Side]] | str:
+def _offline_checks(args) -> tuple[list[Db], Side, list[Side]] | str:
     """The -n counterpart of _safety_checks: nothing may touch the
     filesystem, so existence and realpath are out. Roots resolve lexically
     against the stored mountpoints, disjointness is checked on the resolved
-    (mountpoint, rel-prefix) identities, and the no-rows and
+    (mount path, rel-prefix) identities -- mount PATHS, since mountpoint ids
+    are per database -- and the no-rows, one-database-per-root, and
     mixed-algorithm refusals hold unchanged. ACTUAL is checked disjoint
     from every cull, as in the live path; culls are not checked against
     each other."""
-    try:
-        db = Db(args.database, writable=False)
-    except (FileNotFoundError, sqlite3.OperationalError) as e:
-        return str(e)
-
-    actual = Side.offline(args.actual, db)
-    if actual is None:
-        db.close()
-        return (f"{args.actual}: no stored mountpoint contains this ACTUAL "
-                f"root; spell it as sumtag recorded it")
-    culls = []
-    for given in args.cull:
-        side = Side.offline(given, db)
-        if side is None:
+    dbs = _open_dbs(args)
+    if isinstance(dbs, str):
+        return dbs
+    bound = _bind(args, dbs, offline=True)
+    if isinstance(bound, str):
+        for db in dbs:
             db.close()
-            return (f"{given}: no stored mountpoint contains this CULL "
-                    f"root; spell it as sumtag recorded it")
-        culls.append(side)
+        return bound
+    actual, culls = bound
     for given, cull in zip(args.cull, culls):
-        if actual.mp_id == cull.mp_id:
+        if actual.mount == cull.mount:
             a, c = actual.base_rel, cull.base_rel
+            err = None
             if a == c:
-                db.close()
-                return f"ACTUAL and CULL {given} are the same directory"
-            if not a or not c or c.startswith(a + "/") or a.startswith(c + "/"):
-                db.close()
-                return f"ACTUAL and CULL {given} overlap (one contains the other)"
-    err = _knows_roots(db, actual, culls, args.allow_mixed)
-    if err is not None:
-        db.close()
-        return err
-    return db, actual, culls
+                err = f"ACTUAL and CULL {given} are the same directory"
+            elif not a or not c or c.startswith(a + "/") or a.startswith(c + "/"):
+                err = f"ACTUAL and CULL {given} overlap (one contains the other)"
+            if err is not None:
+                for db in dbs:
+                    db.close()
+                return err
+    return dbs, actual, culls
+
+
+def _db_lines(dbs: list[Db], actual: Side, culls: list[Side]) -> list[str]:
+    """The summary's database line(s). One database reads as it always
+    has; with several, each names the roots it served, so it is plain
+    which database was read and which was written."""
+    if len(dbs) == 1:
+        return [dbs[0].path]
+    lines = []
+    for db in dbs:
+        parts = []
+        if actual.db is db:
+            parts.append("actual")
+        served = [c.given for c in culls if c.db is db]
+        if served:
+            parts.append("cull" if len(culls) == 1
+                         else "cull " + ", ".join(served))
+        lines.append(f"{db.path} ({'; '.join(parts)})")
+    return lines
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -859,8 +985,11 @@ def main(argv: list[str] | None = None) -> int:
                     "(each cull walked in sync against the same ACTUAL). "
                     "A bare run only previews; --delete arms it.")
     parser.add_argument("--database", required=True, metavar="DB",
-                        help="path to the sumtag SQLite database that knows "
-                             "every tree")
+                        action="append", dest="databases",
+                        help="a sumtag SQLite database; repeat it when the "
+                             "trees were scanned into separate databases "
+                             "(each root is served by the one database "
+                             "holding rows under it)")
     parser.add_argument("actual", metavar="ACTUAL",
                         help="the directory being kept; never modified")
     parser.add_argument("cull", metavar="CULL", nargs="+",
@@ -889,14 +1018,14 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(checked, str):
         print(f"dedupe: {checked}", file=sys.stderr)
         return EXIT_ERRORS
-    db, actual, culls = checked
+    dbs, actual, culls = checked
 
     if args.offline:
         # Approximation by consent, announced -- the sumtag idiom.
         print("offline: predicting from database contents alone "
               "(trust vetoes and filesystem checks skipped)")
 
-    run = Run(args, db, actual, culls)
+    run = Run(args, actual, culls)
     interrupted = False
     try:
         for cull in culls:
@@ -908,7 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         interrupted = True  # commits are per directory; counters are honest
     finally:
-        db.close()
+        for db in dbs:
+            db.close()
 
     if interrupted:
         print("interrupted")
@@ -940,7 +1070,8 @@ def main(argv: list[str] | None = None) -> int:
                                 f"({MARKER})"))
     if run.errors:
         pairs.append(("errors", str(run.errors)))
-    pairs.append(("database", args.database))
+    for line in _db_lines(dbs, actual, culls):
+        pairs.append(("database", line))
     pairs.append(("actual", args.actual))
     pairs.append(("cull", ", ".join(args.cull)))
 

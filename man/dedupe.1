@@ -4,6 +4,8 @@ dedupe \- delete files from a cull tree that duplicate an actual tree
 .SH SYNOPSIS
 .B dedupe
 .BI \-\-database " DB"
+.RB [ \-\-database
+.IR DB " ...]"
 .RB [ \-\-delete ]
 .RB [ \-\-allow\-mixed ]
 .RB [ \-n ", " \-\-offline ]
@@ -35,8 +37,9 @@ in turn, and the run's counters and summary aggregate across them.
 .B dedupe
 deletes files. It is an experimental companion to
 .BR sumtag (1)
-and works from a sumtag SQLite database that already knows both trees; it
-never computes a checksum. A bare run is a full preview
+and works from sumtag SQLite databases that already know the trees \(em one
+database, or several when the trees were scanned separately; it never
+computes a checksum. A bare run is a full preview
 .RB ( "would delete" ", " "would sweep" ", " "would rmdir" ,
 with the database opened read-only); actual deletion requires the explicit
 .B \-\-delete
@@ -119,9 +122,12 @@ must be disjoint from each cull under
 cannot disguise an overlap. Culls are not checked against one another: two
 overlapping culls only cost redundant work, never the copy being kept.
 .IP \(bu 3
-The database must already exist and must know every root: each root's live
-mount point must be recorded and file rows must be present beneath it. An
-unmounted drive is an error, never a silent no-match.
+Every database must already exist, and every root must be known to exactly
+one of them: the root's live mount point must be recorded and file rows
+must be present beneath it. An unmounted drive is an error, never a silent
+no-match. See
+.B SEVERAL DATABASES
+below.
 .IP \(bu 3
 If the roots' rows carry more than one digest algorithm across
 .I ACTUAL
@@ -141,6 +147,42 @@ Pass the roots spelled as sumtag scanned them: row lookups use the absolute
 path as given, exactly as sumtag records paths, so a differently-spelled
 root (for example through a symlinked path component) fails the
 must-know-both-roots check with a clear error rather than matching nothing.
+.SH SEVERAL DATABASES
+.B \-\-database
+may be given more than once, so trees scanned into separate per-volume
+databases can be deduped without first combining them with
+.BR dbmerge (1).
+Each root \(em
+.I ACTUAL
+and every
+.I CULL
+\(em is served by the one database holding rows beneath it. Its rows are
+read from that database, and a cull's deleted files are removed from that
+cull's own database, so each per-volume database stays current with no
+.B "sumtag \-\-prune\-all"
+afterwards.
+.IP \(bu 3
+A root known to more than one of the databases is refused: they may
+disagree, one staler than the other, and deleting from one would leave the
+other out of date. Give only one of them. This also catches a merged
+database given alongside the per-volume databases it was built from.
+.IP \(bu 3
+The same database file given twice, under any spelling, is refused.
+.IP \(bu 3
+A database that serves no root is reported with a warning and not used.
+.IP \(bu 3
+Every database is opened read-only to find the roots. With
+.BR \-\-delete ,
+only the databases serving a cull are reopened for writing; a database
+serving only
+.I ACTUAL
+is never writable.
+.IP \(bu 3
+The mixed-algorithm check spans every root, whichever database serves it.
+.PP
+The run summary shows one
+.B database
+line per database used, each naming the roots it served.
 .SH OFFLINE PREDICTION
 With
 .B \-n
@@ -182,11 +224,13 @@ mismatch).
 .SH OPTIONS
 .TP
 .BI \-\-database " DB"
-Path to the sumtag SQLite database that knows every tree. Required.
+A sumtag SQLite database that knows one or more of the trees. Required;
+repeat it when the trees were scanned into separate databases (see
+.BR "SEVERAL DATABASES" ).
 .TP
 .B \-\-delete
-Actually delete. Without it, the run is a complete preview and the database
-is opened read-only. Deleted files' database rows are removed in the same
+Actually delete. Without it, the run is a complete preview and every
+database is opened read-only. Deleted files' database rows are removed in the same
 run, committed per directory, so an interrupted run stays consistent.
 .TP
 .B \-\-allow\-mixed
@@ -277,6 +321,15 @@ Dismantle several redundant copies against one kept tree in a single run:
 dedupe \-\-database /var/lib/sumtag.sqlite \-\-delete /data/proj \\
     /backup/proj\-old /mnt/archive/proj\-2024
 .EE
+.PP
+Dedupe a copy on another volume whose scan went into its own database;
+the deleted files' rows come out of
+.IR archive.sqlite :
+.PP
+.EX
+dedupe \-\-database /var/lib/sumtag.sqlite \-\-database archive.sqlite \\
+    \-\-delete /data/proj /mnt/archive/proj\-2024
+.EE
 .SH NOTES
 .B dedupe
 is experimental \(em and it is the dangerous companion: always preview
@@ -293,6 +346,7 @@ leaves what it already removed consistently recorded and can be re-run
 safely to finish.
 .SH SEE ALSO
 .BR sumtag (1),
+.BR dbmerge (1),
 .BR grouper (1)
 .SH AUTHOR
 The sumtag authors.
