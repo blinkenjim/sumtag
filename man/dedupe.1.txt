@@ -4,8 +4,8 @@ NAME
        dedupe - delete files from a cull tree that duplicate an actual tree
 
 SYNOPSIS
-       dedupe --database DB [--delete] [--allow-mixed] [-n, --offline] ACTUAL
-       CULL...
+       dedupe --database DB [--database DB ...] [--delete] [--allow-mixed]
+       [-n, --offline] ACTUAL CULL...
 
 DESCRIPTION
        dedupe dismantles one or more redundant copies of a directory tree.
@@ -23,10 +23,11 @@ DESCRIPTION
        them.
 
        dedupe deletes files. It is an experimental companion to sumtag(1) and
-       works from a sumtag SQLite database that already knows both trees; it
-       never computes a checksum. A bare run is a full preview (would delete,
-       would sweep, would rmdir, with the database opened read-only); actual
-       deletion requires the explicit --delete option.
+       works from sumtag SQLite databases that already know the trees — one
+       database, or several when the trees were scanned separately; it never
+       computes a checksum. A bare run is a full preview (would delete, would
+       sweep, would rmdir, with the database opened read-only); actual deletion
+       requires the explicit --delete option.
 
 THE SYNCHRONIZED WALK
        Both trees are walked depth-first at the same time, locked in step by
@@ -100,9 +101,10 @@ SAFETY CHECKS
 	  against one another: two overlapping culls only cost redundant work,
 	  never the copy being kept.
 
-       •  The database must already exist and must know every root: each root's
-	  live mount point must be recorded and file rows must be present
-	  beneath it. An unmounted drive is an error, never a silent no-match.
+       •  Every database must already exist, and every root must be known to
+	  exactly one of them: the root's live mount point must be recorded and
+	  file rows must be present beneath it. An unmounted drive is an error,
+	  never a silent no-match. See SEVERAL DATABASES below.
 
        •  If the roots' rows carry more than one digest algorithm across ACTUAL
 	  and all the culls, the run is refused unless --allow-mixed is given,
@@ -120,6 +122,36 @@ SAFETY CHECKS
        differently-spelled root (for example through a symlinked path component)
        fails the must-know-both-roots check with a clear error rather than
        matching nothing.
+
+SEVERAL DATABASES
+       --database may be given more than once, so trees scanned into separate
+       per-volume databases can be deduped without first combining them with
+       dbmerge(1).  Each root — ACTUAL and every CULL — is served by the one
+       database holding rows beneath it. Its rows are read from that database,
+       and a cull's deleted files are removed from that cull's own database, so
+       each per-volume database stays current with no sumtag --prune-all
+       afterwards.
+
+       •  A root known to more than one of the databases is refused: they may
+	  disagree, one staler than the other, and deleting from one would
+	  leave the other out of date. Give only one of them. This also catches
+	  a merged database given alongside the per-volume databases it was
+	  built from.
+
+       •  The same database file given twice, under any spelling, is refused.
+
+       •  A database that serves no root is reported with a warning and not
+	  used.
+
+       •  Every database is opened read-only to find the roots. With --delete,
+	  only the databases serving a cull are reopened for writing; a
+	  database serving only ACTUAL is never writable.
+
+       •  The mixed-algorithm check spans every root, whichever database serves
+	  it.
+
+       The run summary shows one database line per database used, each naming
+       the roots it served.
 
 OFFLINE PREDICTION
        With -n (--offline), dedupe answers “what might be deleted” from the
@@ -145,13 +177,14 @@ OFFLINE PREDICTION
 
 OPTIONS
        --database DB
-	      Path to the sumtag SQLite database that knows every tree.
-	      Required.
+	      A sumtag SQLite database that knows one or more of the trees.
+	      Required; repeat it when the trees were scanned into separate
+	      databases (see SEVERAL DATABASES).
 
        --delete
-	      Actually delete. Without it, the run is a complete preview and the
-	      database is opened read-only. Deleted files' database rows are
-	      removed in the same run, committed per directory, so an
+	      Actually delete. Without it, the run is a complete preview and
+	      every database is opened read-only. Deleted files' database rows
+	      are removed in the same run, committed per directory, so an
 	      interrupted run stays consistent.
 
        --allow-mixed
@@ -215,6 +248,12 @@ EXAMPLES
        dedupe --database /var/lib/sumtag.sqlite --delete /data/proj \
 	   /backup/proj-old /mnt/archive/proj-2024
 
+       Dedupe a copy on another volume whose scan went into its own database;
+       the deleted files' rows come out of archive.sqlite:
+
+       dedupe --database /var/lib/sumtag.sqlite --database archive.sqlite \
+	   --delete /data/proj /mnt/archive/proj-2024
+
 NOTES
        dedupe is experimental — and it is the dangerous companion: always
        preview first. Both trees should be freshly stamped (sumtag --sum
@@ -230,7 +269,7 @@ NOTES
        can be re-run safely to finish.
 
 SEE ALSO
-       sumtag(1), grouper(1)
+       sumtag(1), dbmerge(1), grouper(1)
 
 AUTHOR
        The sumtag authors.

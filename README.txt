@@ -69,7 +69,7 @@ grouper's derived tables and VACUUM).
 
 DEDUPE -- delete redundant copies (it really deletes files)
 
-    dedupe --database DB [--delete] ACTUAL CULL...
+    dedupe --database DB [--database DB...] [--delete] ACTUAL CULL...
 
 ACTUAL is the copy kept, never modified; each CULL loses every file whose
 digest duplicates one in the corresponding ACTUAL directory.  A bare run is a
@@ -81,6 +81,9 @@ full preview -- deleting requires --delete:
 
 Spell the roots as sumtag scanned them.  -n/--offline predicts from database
 rows alone (nothing need be mounted) and cannot be combined with --delete.
+Trees scanned into separate databases need no merge: repeat --database, and
+each root uses the one database that knows it (deleted files' rows come out
+of the cull's own database).  A root known to two of them is refused.
 
 DBMERGE -- one database from many
 

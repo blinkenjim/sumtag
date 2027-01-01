@@ -559,6 +559,165 @@ import socket as _socket
 from sumtag.dedupe import _ftype_indicator, _oserr
 
 
+def _rows(db: str) -> int:
+    conn = sqlite3.connect(db)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    finally:
+        conn.close()
+
+
+class MultiDatabaseTests(unittest.TestCase):
+    """Repeatable --database (added 2027-01-01): each root is served by the
+    one database holding rows under it; a cull's kills are deleted from its
+    own database; a root two databases know is refused."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        t = self._tmp.name
+        self.actual = os.path.join(t, "actual")
+        self.cull = os.path.join(t, "cull")
+        self.db_a = os.path.join(t, "actual.sqlite")
+        self.db_c = os.path.join(t, "cull.sqlite")
+        os.makedirs(self.actual)
+        os.makedirs(self.cull)
+        _write(self.actual, "a.txt", b"same")
+        _write(self.cull, "renamed.txt", b"same")
+        _write(self.cull, "unique.txt", b"only here")
+        _stamp(self.db_a, self.actual)
+        _stamp(self.db_c, self.cull)
+
+    def _dedupe(self, *extra: str, dbs=None) -> tuple[int, str, str]:
+        argv = []
+        for db in dbs or (self.db_a, self.db_c):
+            argv += ["--database", db]
+        return _run(argv + [self.actual, self.cull, *extra])
+
+    def test_deletes_across_databases_from_the_culls_own_database(self):
+        before_a = _rows(self.db_a)
+        code, out, err = self._dedupe("--delete")
+        self.assertEqual(code, 1, err)
+        self.assertFalse(os.path.exists(os.path.join(self.cull, "renamed.txt")))
+        self.assertTrue(os.path.exists(os.path.join(self.cull, "unique.txt")))
+        self.assertTrue(os.path.exists(os.path.join(self.actual, "a.txt")))
+        self.assertEqual(_rows(self.db_c), 1)   # the kill's row is gone
+        self.assertEqual(_rows(self.db_a), before_a)  # ACTUAL's untouched
+
+    def test_database_order_does_not_matter(self):
+        code, out, _ = self._dedupe(dbs=(self.db_c, self.db_a))
+        self.assertEqual(code, 1)
+        self.assertIn("would delete " + os.path.join(self.cull, "renamed.txt"),
+                      out)
+
+    def test_only_the_culls_database_is_made_writable(self):
+        opened = []
+        real = dedupe.Db.make_writable
+
+        def spy(db):
+            opened.append(db.path)
+            real(db)
+
+        with mock.patch.object(dedupe.Db, "make_writable", spy):
+            code, _, err = self._dedupe("--delete")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(opened, [self.db_c])
+
+    def test_preview_makes_nothing_writable(self):
+        with mock.patch.object(dedupe.Db, "make_writable") as mw:
+            code, _, _ = self._dedupe()
+        self.assertEqual(code, 1)
+        mw.assert_not_called()
+
+    def test_summary_names_what_each_database_served(self):
+        _, out, _ = self._dedupe()
+        flat = " ".join(out.split())
+        self.assertIn(f"database: {self.db_a} (actual)", flat)
+        self.assertIn(f"database: {self.db_c} (cull)", flat)
+
+    def test_root_known_to_two_databases_is_refused(self):
+        _stamp(self.db_a, self.cull)  # now both databases know CULL
+        code, out, err = self._dedupe("--delete")
+        self.assertEqual(code, 2)
+        self.assertIn("this CULL root is known to more than one database", err)
+        self.assertIn("pass only one of them", err)
+        self.assertEqual(out, "")
+        self.assertTrue(os.path.exists(os.path.join(self.cull, "renamed.txt")))
+
+    def test_same_database_twice_is_refused(self):
+        respelled = os.path.join(os.path.dirname(self.db_c), ".",
+                                 os.path.basename(self.db_c))
+        code, _, err = self._dedupe(dbs=(self.db_a, self.db_c, respelled))
+        self.assertEqual(code, 2)
+        self.assertIn("same database as", err)
+
+    def test_unused_database_is_warned_and_skipped(self):
+        other = os.path.join(self._tmp.name, "other")
+        _write(other, "x.txt", b"elsewhere")
+        db_o = os.path.join(self._tmp.name, "other.sqlite")
+        _stamp(db_o, other)
+        code, out, err = self._dedupe(dbs=(self.db_a, self.db_c, db_o))
+        self.assertEqual(code, 1)
+        self.assertIn(f"{db_o}: holds no rows under any given root; not used",
+                      err)
+        db_lines = [l for l in out.splitlines() if l.startswith("database:")]
+        self.assertEqual(len(db_lines), 2)
+        self.assertFalse(any(db_o in l for l in db_lines))
+
+    def test_root_in_no_database_is_refused(self):
+        code, _, err = self._dedupe(dbs=(self.db_a,))
+        self.assertEqual(code, 2)
+        self.assertIn("no database rows under this CULL root", err)
+        db_o = os.path.join(self._tmp.name, "empty.sqlite")
+        _stamp(db_o, self.actual)
+        code, _, err = self._dedupe(dbs=(self.db_a, db_o))
+        self.assertEqual(code, 2)
+        # ACTUAL is in both of these, so that refusal comes first.
+        self.assertIn("this ACTUAL root is known to more than one", err)
+
+    def test_mixed_algorithms_across_databases_refused(self):
+        conn = sqlite3.connect(self.db_c)
+        conn.execute("UPDATE files SET algo = 'md5'")
+        conn.commit()
+        conn.close()
+        code, _, err = self._dedupe()
+        self.assertEqual(code, 2)
+        self.assertIn("mixed digest algorithms", err)
+
+    def test_offline_across_databases(self):
+        shutil.rmtree(self.actual)
+        shutil.rmtree(self.cull)
+        code, out, _ = self._dedupe("-n")
+        self.assertEqual(code, 1)
+        self.assertIn("might delete " + os.path.join(self.cull, "renamed.txt"),
+                      out)
+
+    def test_offline_inode_note_needs_the_same_mount_not_the_same_id(self):
+        # Two databases, each numbering its only mount 1, on DIFFERENT
+        # mounts: equal recorded inodes mean nothing across filesystems,
+        # so no shared-inode note. (Comparing ids would have noted it.)
+        from sumtag.store import SQLiteStore
+        t = self._tmp.name
+        paths = {}
+        for name, mount in (("a", "/vol-one"), ("c", "/vol-two")):
+            db = os.path.join(t, f"synthetic-{name}.sqlite")
+            st = SQLiteStore(db)
+            mp = st.ensure_mountpoint(mount)
+            self.assertEqual(mp, 1)
+            st.upsert_file(mp, "dir/f.bin", 42, "xxh3", "ab" * 8,
+                           "2026-01-01T00:00:00.000000Z",
+                           "2026-01-01T00:00:00.000000Z",
+                           "2026-01-01T00:00:00.000000Z", schema.VERSION)
+            st.close()
+            paths[name] = db
+        code, out, err = _run(["--database", paths["a"], "--database",
+                               paths["c"], "/vol-one/dir", "/vol-two/dir",
+                               "-n"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("might delete /vol-two/dir/f.bin", out)
+        self.assertNotIn("same recorded inode", err)
+
+
 class FtypeIndicatorTests(unittest.TestCase):
     """The documented ls -F mapping (CLAUDE.md "Type indicators"): '@'
     symlink, '/' directory, '*' executable file, '|' FIFO, '=' socket; a
