@@ -6,6 +6,8 @@ NAME
 SYNOPSIS
        query --database DB [--database DB ...] du [-a] [--sort name|size]
        PATH...
+       query --database DB [--database DB ...] ls [-ltrFa] [--no-classify]
+       PATH...
        query --database DB [--database DB ...] -i | --interactive
 
 DESCRIPTION
@@ -24,6 +26,8 @@ DESCRIPTION
 
        du     The sizes of a path and its immediate children, in the manner of
 	      du(1).
+
+       ls     A directory's contents, in the manner of a simple ls(1).
 
 QUERY DU
        For each PATH, query du prints the size of every immediate child of PATH
@@ -97,7 +101,7 @@ DU OPTIONS
 	      itself still comes last. Without --sort, the sort setting decides
 	      (see SETTINGS), and by default that is name order.
 
-OUTPUT
+DU OUTPUT
        One line per entry on standard output:
 
        1.5G  1610612736	 /Volumes/tank1/photos
@@ -108,6 +112,71 @@ OUTPUT
        (1048575 bytes is 1.0M); and plain bytes below 1K. The second column is
        the size in bytes. Both columns are right-aligned within each PATH's
        block. The third is the path.
+
+QUERY LS
+       For each PATH that is a directory, query ls lists the names of its
+       immediate children; a PATH that is a file is listed as given. What
+       counts as a file or a directory is what query du counts (see Files and
+       directories, above). Names are in the same case-insensitive order as
+       query du, and names beginning with a dot are listed only with -a.  To a
+       terminal the names are laid out in columns; otherwise, one per line.
+
+       With several PATHs, the files come first, then each directory in the
+       order given under a PATH: heading, with blank lines between, as ls(1)
+       lays them out.
+
+   Long listing
+       -l prints one line per entry:
+
+       -rw-r--r-- 1 jim staff 5000 Jun 17  2020 notes.txt
+       d????????? ? ?	?     42107 Jan	 1 12:34 photos
+
+       For a file these are the mode, link count, owner, group, size, and
+       modification time that sumtag recorded. Owner and group are names where
+       this machine knows the numbers, and the numbers otherwise. Only sumtag
+       --locate records the mode, links, owner, group, and size; a field it
+       never recorded shows as ?, and a note on standard error says so. The
+       time is shown as ls(1) shows it, in local time: the clock within the
+       last six months, the year otherwise.
+
+       A directory has no record of its own in the database, so its mode,
+       links, owner, and group show as ?.  Its size is the total of the files
+       beneath it, as query du reports it, and its time is the newest
+       modification time among the files beneath it — a stand-in for the
+       directory's own time, not the same thing.
+
+       Neither the ACL marker (+) nor the total line of ls(1) appears: the
+       database records neither.
+
+   Speed
+       A plain listing, or -F, reads one index entry per child, so it is quick
+       on any directory.  -l and -t need the size and newest time beneath every
+       child directory, which costs what query du costs: a read of every file
+       record beneath PATH.
+
+LS OPTIONS
+       These go after ls, and combine as in ls(1) (-ltr).
+
+       -l     The long listing, above.
+
+       -t     Sort by time, newest first, with the name breaking ties. A
+	      directory's time is the newest among the files beneath it.
+
+       -r     Reverse the order.
+
+       -F, --classify
+	      Append / to a directory and * to a file whose recorded mode is
+	      executable. These come from the database alone, so there is no @
+	      — a symbolic link is never recorded. Without -F or --no-classify,
+	      the classify setting decides (see SETTINGS); by default, no
+	      indicators.
+
+       --no-classify
+	      No indicators, whatever the classify setting says. If both this
+	      and -F are given, the later one wins.
+
+       -a, --all
+	      Also list names beginning with a dot.
 
 INTERACTIVE MODE
        With -i, query opens and checks the databases once, then prints a prompt
@@ -121,8 +190,8 @@ INTERACTIVE MODE
        words the way the shell splits them, so quoting works (du "/saturn/My
        Photos"), but there are no wildcards, pipes, or redirections. Empty
        lines, and lines beginning with #, are ignored. Relative paths are taken
-       against the current directory, and at the prompt du with no PATH reports
-       on the current directory, as du(1) does.
+       against the current directory, and at the prompt du or ls with no PATH
+       reports on the current directory, as du(1) and ls(1) do.
 
        A mistake — an unknown command, a bad option, a path in no database —
        prints its usual message and returns to the prompt.  help lists the
@@ -183,6 +252,16 @@ INTERACTIVE MODE
        recall earlier lines. The history is kept between sessions in
        ~/.query_history.
 
+       Where Python uses GNU readline, as on Linux, query reads ~/.inputrc (or
+       $INPUTRC) like any readline program, under the name query, so $if query
+       sections apply to it. (Python reads the file once itself, as python,
+       before query starts, so $if Python sections apply too.) Tab completion
+       follows ~/.inputrc's completion-ignore-case and completion-map-case
+       unless the completion-ignore-case setting says otherwise (see SETTINGS).
+       Where Python uses libedit instead, as it usually does on macOS,
+       ~/.inputrc is not read; libedit's ~/.editrc has no equivalent, and the
+       setting is the way to ignore case.
+
        When standard input is not a terminal (query --database db.sqlite -i <
        commands.txt), no prompts are printed and no history is kept: the lines
        are simply run in order, which makes small scripts possible.
@@ -207,7 +286,25 @@ SETTINGS
        An option given to a subcommand always wins; after that, a set at the
        prompt, then ~/.queryrc, then the subcommand's built-in default. A
        subcommand's help (du -h) shows the default in force and where it came
-       from. So far there is one setting:
+       from. A setting applies to every subcommand that has its option, and the
+       others ignore it. The settings:
+
+       classify
+	      The default for ls -F: on (always add indicators), off (never),
+	      or auto (only when standard output is a terminal, so that a pipe
+	      gets plain names — GNU ls's --classify=auto).  default restores
+	      the built-in, which is off.  ls --no-classify overrides the
+	      setting for one command.
+
+       completion-ignore-case
+	      Whether Tab completion at the interactive prompt ignores case: on
+	      or off.  A match takes its own spelling, so du /saturn/my
+	      completes to /saturn/My\ Photos/; only the last part of a path is
+	      matched this way, as in readline itself.	default follows
+	      ~/.inputrc's completion-ignore-case where readline's settings can
+	      be read, and is off elsewhere; set shows which. With case
+	      ignored, ~/.inputrc's completion-map-case also treats - and _ as
+	      the same.
 
        sort   The default for the subcommands' --sort option: name or size, or
 	      default for each subcommand's built-in order. A key is accepted
@@ -228,6 +325,10 @@ FILES
        ~/.query_history
 	      The interactive prompt's line history.
 
+       ~/.inputrc
+	      Line-editing settings, read by GNU readline (see Editing and
+	      history).
+
 EXIT STATUS
        0      Every PATH was answered.
 
@@ -240,7 +341,7 @@ EXIT STATUS
        130    Interrupted (Ctrl-C).
 
        These describe a single subcommand run from the command line; for -i see
-       INTERACTIVE MODE.  A broken pipe, such as query ... du ... | head, ends
+       INTERACTIVE MODE.  A broken pipe, such as query ... ls ... | head, ends
        the run quietly.
 
 EXAMPLES
@@ -261,13 +362,19 @@ EXAMPLES
        query --database tank1.sqlite --database tank2.sqlite \
 	   du /Volumes/tank1 /Volumes/tank2
 
+       What is in a directory, newest first, without mounting the drive:
+
+       query --database archive.sqlite ls -lt /Volumes/tank1/photos
+
        Several questions against one opening of the databases:
 
        query --database archive.sqlite -i
 
-       Always list the largest entries first:
+       Always list the largest entries first, and mark directories in listings
+       shown on a terminal:
 
        echo 'set sort size' >> ~/.queryrc
+       echo 'set classify auto' >> ~/.queryrc
 
 SEE ALSO
        bash(1), sumtag(1), refind(1), grouper(1), dedupe(1), dbmerge(1), du(1),

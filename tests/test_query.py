@@ -758,7 +758,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_first_word(self):
         self.assertEqual(self.c(""), [
-            "cd ", "cwd ", "dirs ", "du ", "exit ", "help ", "popd ",
+            "cd ", "cwd ", "dirs ", "du ", "exit ", "help ", "ls ", "popd ",
             "pushd ", "pwd ", "quit ", "set "])
         self.assertEqual(self.c("p"), ["popd ", "pushd ", "pwd "])
         self.assertEqual(self.c("du"), ["du "])
@@ -773,8 +773,11 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(self.c("cd -"), ["--help ", "-h "])
 
     def test_set_completes_settings_and_values(self):
-        self.assertEqual(self.c("set "), ["sort "])
+        self.assertEqual(self.c("set "),
+                         ["classify ", "completion-ignore-case ", "sort "])
         self.assertEqual(self.c("set s"), ["sort "])
+        self.assertEqual(self.c("set classify "),
+                         ["on ", "off ", "auto ", "default "])
         self.assertEqual(self.c("set sort "), ["name ", "size ", "default "])
         self.assertEqual(self.c("set sort d"), ["default "])
         self.assertEqual(self.c("set sort size "), [])
@@ -840,6 +843,70 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(query.columns(["a", "b", "c", "d", "e"], 9),
                          ["a  c  e", "b  d"])
         self.assertEqual(query.columns(["long-name"], 4), ["long-name"])
+
+    def ignoring_case(self, map_case=False):
+        self.session.settings.set("completion-ignore-case", "on", "test")
+        self.session.settings.readline["completion-map-case"] = map_case
+
+    def test_case_is_exact_by_default(self):
+        self.assertEqual(self.c("du /tank/my"), [])
+        self.assertEqual(self.c("DU"), [])
+
+    def test_ignoring_case_respells_the_match(self):
+        self.ignoring_case()
+        self.assertEqual(self.c("du /tank/my"), ["/tank/My\\ Photos/"])
+        self.assertEqual(self.c("du my"), ["My\\ Photos/"])
+        self.assertEqual(self.c("du D"), ["d/", "d.txt ", "docs/"])
+        self.assertEqual(self.c("DU"), ["du "])
+        self.assertEqual(self.c("du --SO"), ["--sort "])
+        self.assertEqual(self.c("du --sort SI"), ["size "])
+        self.assertEqual(self.c("set COMP"), ["completion-ignore-case "])
+        self.assertEqual(self.c("cd /TA"), ["/tank/"])
+
+    def test_ignoring_case_inside_an_open_quote(self):
+        self.ignoring_case()
+        self.assertEqual(self.c('du "my'), ['"My Photos/'])
+        self.assertEqual(self.c("du 'my"), ["'My Photos/"])
+
+    def test_only_the_text_readline_replaces_can_be_respelled(self):
+        self.ignoring_case()
+        # "my\ " lies before readline's text ("ph"), so it can't be fixed:
+        # the match is dropped rather than offered misspelled.
+        self.assertEqual(self.c("du my\\ ph"), [])
+        self.assertEqual(self.c("du My\\ ph"), ["Photos/"])
+
+    def test_earlier_directories_must_match_exactly(self):
+        self.ignoring_case()
+        self.assertEqual(self.c("du /TANK/d"), [])  # as readline's own
+
+    def test_map_case_treats_dash_and_underscore_alike(self):
+        def fake(conn, path, start=""):
+            return {n: False for n in ("a-b", "a_c", "ab")
+                    if n.startswith(start)}
+
+        with mock.patch.object(query, "child_names", fake):
+            self.ignoring_case(map_case=True)
+            self.assertEqual(self.c("du a_"), ["a-b ", "a_c "])
+            self.ignoring_case(map_case=False)
+            self.assertEqual(self.c("du a_"), ["a_c "])
+
+    def test_setting_off_overrides_readline(self):
+        self.session.settings.readline["completion-ignore-case"] = True
+        self.assertEqual(self.c("du /tank/my"), ["/tank/My\\ Photos/"])
+        self.session.settings.set("completion-ignore-case", "off", "test")
+        self.assertEqual(self.c("du /tank/my"), [])
+
+    def test_folded_lookup_uses_the_first_letters_spellings(self):
+        seen = []
+        real = query.child_names
+
+        def spy(conn, path, start=""):
+            seen.append(start)
+            return real(conn, path, start)
+
+        with mock.patch.object(query, "child_names", spy):
+            self.session.names("/tank", "my", fold=str.casefold)
+        self.assertEqual(sorted(seen), ["M", "m"])
 
     def test_split_partial_matches_shlex(self):
         import shlex
@@ -924,7 +991,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(err.splitlines(), [
             f"query: {rc}:1: sort: no command sorts by 'bogus' "
             f"(keys: name, size, or default)",
-            f"query: {rc}:2: no such setting: colour (settings: sort)",
+            f"query: {rc}:2: no such setting: colour "
+            f"(settings: classify, completion-ignore-case, sort)",
             f"query: {rc}:3: only set lines belong here, not 'cd'",
             f"query: {rc}:4: expected: set SETTING VALUE",
             f"query: {rc}:5: No closing quotation"])
@@ -932,8 +1000,8 @@ class SettingsTests(unittest.TestCase):
     def test_set_at_the_prompt(self):
         self.rc_says("set sort size")
         code, out, err = self.run_with_rc(["-i"], stdin="\n".join([
-            "set", "du /tank/d", "set sort name", "set sort",
-            "du /tank/d", "set sort default", "set", "du /tank/d",
+            "set sort", "du /tank/d", "set sort name", "set sort",
+            "du /tank/d", "set sort default", "set sort", "du /tank/d",
             "du --sort size /tank/d"]) + "\n")
         self.assertEqual((code, err), (0, ""))
         lines = out.splitlines()
@@ -954,7 +1022,7 @@ class SettingsTests(unittest.TestCase):
         self.run_with_rc(["-i"], stdin="set sort name\n")
         with open(self.rc) as f:
             self.assertEqual(f.read(), "set sort size\n")  # never written
-        _, out, _ = self.run_with_rc(["-i"], stdin="set\n")
+        _, out, _ = self.run_with_rc(["-i"], stdin="set sort\n")
         self.assertEqual(out, f"sort = size  ({self.rc}:1)\n")
 
     def test_set_refusals_at_the_prompt(self):
@@ -962,11 +1030,15 @@ class SettingsTests(unittest.TestCase):
             "set sort x", "set frob", "set frob size",
             "set sort name extra", "set"]) + "\n")
         self.assertIn("query: set: sort: no command sorts by 'x'", err)
-        self.assertIn("query: set: no such setting: frob (settings: sort)",
+        self.assertIn("query: set: no such setting: frob "
+                      "(settings: classify, completion-ignore-case, sort)",
                       err)
         self.assertEqual(err.count("no such setting: frob"), 2)
         self.assertIn("set: error: unrecognized arguments: extra", err)
-        self.assertEqual(out, "sort = default  (built in)\n")
+        self.assertEqual(out, "classify = default  (built in)\n"
+                              "completion-ignore-case = default  "
+                              "(built in: off)\n"
+                              "sort = default  (built in)\n")
 
     def test_set_is_prompt_only(self):
         code, out, err = _run(["--database", self.db, "set", "sort", "size"])
@@ -999,9 +1071,404 @@ class SettingsTests(unittest.TestCase):
         settings.apply(args, du)
         self.assertEqual(args.sort, "size")
 
+    def test_classify_setting(self):
+        _make_rich_db(self.db, {"/t": [_f("run", mode=_EXEC), _f("d/x"),
+                                       _f("plain")]})
+        self.rc_says("set classify on")
+        _, out, _ = self.run_with_rc(["ls", "/t"])
+        self.assertEqual(out.split(), ["d/", "plain", "run*"])
+        _, out, _ = self.run_with_rc(["ls", "-l", "/t"])
+        self.assertTrue(out.splitlines()[0].endswith(" d/"))
+        _, out, _ = self.run_with_rc(["ls", "--no-classify", "/t"])
+        self.assertEqual(out.split(), ["d", "plain", "run"])
+        _, out, _ = self.run_with_rc(["ls", "--no-classify", "-F", "/t"])
+        self.assertEqual(out.split(), ["d/", "plain", "run*"])  # last wins
+        self.rc_says("set classify off")
+        _, out, _ = self.run_with_rc(["ls", "/t"])
+        self.assertEqual(out.split(), ["d", "plain", "run"])
+        _, out, _ = self.run_with_rc(["ls", "--classify", "/t"])
+        self.assertEqual(out.split(), ["d/", "plain", "run*"])
+
+    def test_classify_auto_follows_the_terminal(self):
+        _make_rich_db(self.db, {"/t": [_f("d/x")]})
+        self.rc_says("set classify auto")
+        _, out, _ = self.run_with_rc(["ls", "/t"])
+        self.assertEqual(out, "d\n")  # a pipe: plain names
+        with mock.patch.object(query, "_tty", return_value=True):
+            _, out, _ = self.run_with_rc(["ls", "/t"])
+        self.assertEqual(out, "d/\n")
+
+    def test_classify_at_the_prompt(self):
+        _make_rich_db(self.db, {"/t": [_f("d/x")]})
+        _, out, err = self.run_with_rc(["-i"], stdin="\n".join([
+            "ls /t", "set classify on", "ls /t", "set classify", "ls -h",
+            "set classify default", "ls /t", "set classify maybe"]) + "\n")
+        lines = out.splitlines()
+        self.assertEqual(lines[:3], ["d", "d/",
+                                     "classify = on  (set at the prompt)"])
+        self.assertIn("default: on, set at the prompt", " ".join(out.split()))
+        self.assertEqual(lines[-1], "d")
+        self.assertIn("query: set: classify: expected on, off, auto, or "
+                      "default, not 'maybe'", err)
+
+    def test_set_lists_every_setting(self):
+        self.rc_says("set classify auto")
+        _, out, _ = self.run_with_rc(["-i"], stdin="set\n")
+        self.assertEqual(out, f"classify = auto  ({self.rc}:1)\n"
+                              f"completion-ignore-case = default  "
+                              f"(built in: off)\n"
+                              f"sort = default  (built in)\n")
+
+    def test_classify_help_default(self):
+        _make_db(self.db, {"/t": [("x", 1)]})
+        _, out, _ = self.run_with_rc(["ls", "-h"])
+        self.assertIn("default: off", " ".join(out.split()))
+        self.rc_says("set classify auto")
+        _, out, _ = self.run_with_rc(["ls", "-h"])
+        self.assertIn(f"default: auto, {self.rc}:1", " ".join(out.split()))
+
+    def test_completion_ignore_case_setting(self):
+        _, out, err = self.run_with_rc(["-i"], stdin="\n".join([
+            "set completion-ignore-case", "set completion-ignore-case on",
+            "set completion-ignore-case", "set completion-ignore-case maybe",
+            "set completion-ignore-case default",
+            "set completion-ignore-case"]) + "\n")
+        self.assertEqual(out.splitlines(), [
+            "completion-ignore-case = default  (built in: off)",
+            "completion-ignore-case = on  (set at the prompt)",
+            "completion-ignore-case = default  (set at the prompt: off)"])
+        self.assertIn("query: set: completion-ignore-case: expected on, off, "
+                      "or default, not 'maybe'", err)
+
+    def test_default_shows_readlines_value(self):
+        settings = query.Settings({})
+        settings.readline["completion-ignore-case"] = True
+        self.assertEqual(settings.show("completion-ignore-case"),
+                         "completion-ignore-case = default  "
+                         "(built in, following readline: on)")
+        self.assertEqual(settings.ignore_case(), (True, False))
+        settings.readline["completion-map-case"] = True
+        self.assertEqual(settings.ignore_case(), (True, True))
+        settings.set("completion-ignore-case", "off", "x")
+        self.assertEqual(settings.ignore_case(), (False, False))
+
+    def test_in_the_rc_file(self):
+        self.rc_says("set completion-ignore-case on")
+        _, out, _ = self.run_with_rc(["-i"],
+                                     stdin="set completion-ignore-case\n")
+        self.assertEqual(out, f"completion-ignore-case = on  "
+                              f"({self.rc}:1)\n")
+
     def test_help_lists_set(self):
         _, out, _ = self.run_with_rc(["-i"], stdin="help\n")
         self.assertIn("Settings:\n  set ", out)
+
+
+def _make_rich_db(path: str, rows: dict[str, list[dict]]) -> None:
+    """Like _make_db, but each row is a dict of column values (rel, and any
+    of size, mode, nlink, uid, gid, mtime) -- for ls -l."""
+    conn = sqlite3.connect(path)
+    conn.executescript(_SCHEMA_SQL)
+    for mount, files in rows.items():
+        conn.execute("INSERT INTO mountpoints(path) VALUES (?)", (mount,))
+        mp_id = conn.execute("SELECT id FROM mountpoints WHERE path = ?",
+                             (mount,)).fetchone()[0]
+        for r in files:
+            conn.execute(
+                "INSERT INTO files (mountpoint_id, rel_path, inode, algo, "
+                "digest, file_mtime, hashed_at, run_started_at, version, "
+                "size, mode, nlink, uid, gid) VALUES (?, ?, 1, 'xxh3', 'd', "
+                "?, 't', 't', '0.1.0', ?, ?, ?, ?, ?)",
+                (mp_id, r["rel"], r.get("mtime", "2020-06-15T12:00:00Z"),
+                 r.get("size"), r.get("mode"), r.get("nlink"), r.get("uid"),
+                 r.get("gid")))
+    conn.commit()
+    conn.close()
+
+
+ME, MY_GROUP = os.getuid(), os.getgid()
+_FILE, _EXEC = 0o100644, 0o100755
+
+
+def _f(rel, size=1, mode=_FILE, mtime="2020-06-15T12:00:00Z", nlink=1,
+       uid=ME, gid=MY_GROUP):
+    return dict(rel=rel, size=size, mode=mode, mtime=mtime, nlink=nlink,
+                uid=uid, gid=gid)
+
+
+class LsTests(unittest.TestCase):
+    """query ls: a simple ls(1) over the database."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = os.path.join(self._tmp.name, "db.sqlite")
+        _make_rich_db(self.db, {"/tank": [
+            _f("d/b.txt", 20, mtime="2020-06-15T12:00:00Z"),
+            _f("d/A.txt", 300, mtime="2020-06-17T12:00:00Z"),
+            _f("d/run", 4, _EXEC, mtime="2020-06-16T12:00:00Z"),
+            _f("d/sub/x", 5000, mtime="2020-06-19T12:00:00Z"),
+            _f("d/sub/y", 7, mtime="2020-06-14T12:00:00Z"),
+            _f("d/.hidden", 1, mtime="2020-06-20T12:00:00Z"),
+            _f("d/.git/HEAD", 2),
+            _f("other/f", 1),
+        ]})
+        self.me = query._owner(ME)
+        self.grp = query._group_name(MY_GROUP)
+
+    def ls(self, *argv: str, dbs=None):
+        args = []
+        for db in dbs or (self.db,):
+            args += ["--database", db]
+        return _run(args + ["ls", *argv])
+
+    def test_names_in_walker_order_hidden_omitted(self):
+        code, out, err = self.ls("/tank/d")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), ["A.txt", "b.txt", "run", "sub"])
+
+    def test_all_shows_hidden(self):
+        _, out, _ = self.ls("-a", "/tank/d")
+        self.assertEqual(out.splitlines(),
+                         [".git", ".hidden", "A.txt", "b.txt", "run", "sub"])
+
+    def test_classify(self):
+        _, out, _ = self.ls("-F", "/tank/d")
+        self.assertEqual(out.splitlines(), ["A.txt", "b.txt", "run*", "sub/"])
+
+    def test_classify_without_a_recorded_mode(self):
+        _make_db(self.db + "2", {"/t": [("x", 1)]})
+        _, out, _ = self.ls("-F", "/t", dbs=[self.db + "2"])
+        self.assertEqual(out, "x\n")  # a file, mode unknown: no *
+
+    def test_a_file_is_listed_as_given(self):
+        _, out, _ = self.ls("/tank/d/run")
+        self.assertEqual(out, "/tank/d/run\n")
+
+    def test_columns_to_a_terminal(self):
+        with mock.patch.object(query, "_tty", return_value=True), \
+                mock.patch.object(query.shutil, "get_terminal_size",
+                                  return_value=os.terminal_size((20, 24))):
+            _, out, _ = self.ls("-F", "/tank/d")
+        self.assertEqual(out.splitlines(), ["A.txt  run*", "b.txt  sub/"])
+
+    def test_several_paths(self):
+        _, out, _ = self.ls("/tank/other", "/tank/d/run", "/tank/d/b.txt",
+                            "/tank/d/sub")
+        self.assertEqual(out, "/tank/d/b.txt\n/tank/d/run\n\n"
+                              "/tank/other:\nf\n\n/tank/d/sub:\nx\ny\n")
+
+    def test_long(self):
+        code, out, err = self.ls("-l", "/tank/d")
+        self.assertEqual((code, err), (0, ""))
+        w = max(len(self.me), 1)
+        g = max(len(self.grp), 1)
+        self.assertEqual(out.splitlines(), [
+            f"-rw-r--r-- 1 {self.me:<{w}} {self.grp:<{g}}  300 Jun 17  2020 A.txt",
+            f"-rw-r--r-- 1 {self.me:<{w}} {self.grp:<{g}}   20 Jun 15  2020 b.txt",
+            f"-rwxr-xr-x 1 {self.me:<{w}} {self.grp:<{g}}    4 Jun 16  2020 run",
+            f"d????????? ? {'?':<{w}} {'?':<{g}} 5007 Jun 19  2020 sub",
+        ])
+
+    def test_long_classify(self):
+        _, out, _ = self.ls("-lF", "/tank/d")
+        self.assertTrue(out.splitlines()[2].endswith(" run*"))
+        self.assertTrue(out.splitlines()[3].endswith(" sub/"))
+
+    def test_unknown_ids_show_as_numbers(self):
+        _make_rich_db(self.db + "2", {"/t": [_f("x", uid=4242424,
+                                                gid=4242424)]})
+        with mock.patch.object(query.pwd, "getpwuid", side_effect=KeyError), \
+                mock.patch.object(query.grp, "getgrgid", side_effect=KeyError):
+            _, out, _ = self.ls("-l", "/t", dbs=[self.db + "2"])
+        self.assertEqual(out.split()[2:4], ["4242424", "4242424"])
+
+    def test_missing_stat_data(self):
+        _make_rich_db(self.db + "2", {"/t": [
+            _f("a", 5), dict(rel="b"), dict(rel="c/d")]})
+        code, out, err = self.ls("-l", "/t", dbs=[self.db + "2"])
+        self.assertEqual(code, 0)
+        self.assertEqual([line.split()[:5] for line in out.splitlines()], [
+            ["-rw-r--r--", "1", self.me, self.grp, "5"],
+            ["-?????????", "?", "?", "?", "?"],
+            ["d?????????", "?", "?", "?", "0"]])
+        self.assertIn("query: /t: some files have no stat data", err)
+        _, _, err = self.ls("-l", "/t/c", dbs=[self.db + "2"])
+        self.assertIn("query: /t/c: No stat data available", err)
+        _, _, err = self.ls("/t", dbs=[self.db + "2"])
+        self.assertEqual(err, "")  # only -l shows the fields
+
+    def test_time_order_and_reverse(self):
+        order = lambda out: out.split()
+        self.assertEqual(order(self.ls("-t", "/tank/d")[1]),
+                         ["sub", "A.txt", "run", "b.txt"])  # sub: newest, x
+        self.assertEqual(order(self.ls("-tr", "/tank/d")[1]),
+                         ["b.txt", "run", "A.txt", "sub"])
+        self.assertEqual(order(self.ls("-r", "/tank/d")[1]),
+                         ["sub", "run", "b.txt", "A.txt"])
+
+    def test_time_ties_break_by_name_reversed_by_r(self):
+        _make_rich_db(self.db + "2", {"/t": [_f("b"), _f("a"), _f("c")]})
+        self.assertEqual(self.ls("-t", "/t", dbs=[self.db + "2"])[1].split(),
+                         ["a", "b", "c"])
+        self.assertEqual(self.ls("-tr", "/t", dbs=[self.db + "2"])[1].split(),
+                         ["c", "b", "a"])  # GNU ls -tr
+
+    def test_unknown_path_and_two_databases(self):
+        code, out, err = self.ls("/tank/nope", "/tank/d/run")
+        self.assertEqual((code, out), (1, "/tank/d/run\n"))
+        self.assertIn("query: /tank/nope: not in any database", err)
+        _make_rich_db(self.db + "2", {"/tank": [_f("d/zz")]})
+        code, _, err = self.ls("/tank/d", dbs=[self.db, self.db + "2"])
+        self.assertEqual(code, 2)
+        self.assertIn("known to more than one database", err)
+
+    def test_path_is_required_on_the_command_line(self):
+        code, _, err = self.ls()
+        self.assertEqual(code, 2)
+        self.assertIn("required: PATH", err)
+
+    def test_at_the_prompt(self):
+        stdin = io.StringIO("cd /tank/d\nls\nls -F sub ../other\nls -h\n")
+        with mock.patch.object(sys, "stdin", stdin):
+            code, out, err = _run(["--database", self.db, "-i"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(out.startswith(
+            "A.txt\nb.txt\nrun\nsub\nsub:\nx\ny\n\n../other:\nf\n"))
+        self.assertIn("usage: ls [-h] [-l] [-t] [-r] [-F] [--no-classify] [-a]",
+                      out)
+
+    def test_completion_offers_files_and_directories(self):
+        conn = sqlite3.connect(self.db)
+        self.addCleanup(conn.close)
+        _, subs = query._prompt_parser()
+        with mock.patch.object(os, "getcwd", return_value="/tank/d"):
+            session = query.Session([("db", conn)])
+        self.assertEqual(query.complete("ls r", "r", subs, session),
+                         ["run "])
+        self.assertEqual(query.complete("ls -", "-", subs, session),
+                         ["--all ", "--classify ", "--help ", "--no-classify ",
+                          "-F ", "-a ", "-h ", "-l ", "-r ", "-t "])
+
+    def test_help_lists_ls(self):
+        _, out, _ = _run(["--database", self.db, "--help"])
+        self.assertIn("ls ", out)
+
+
+class LsTimeTests(unittest.TestCase):
+    """ls -l's time column: ls's recent/old forms, in local time."""
+
+    NOW = query.datetime(2027, 1, 1, 12, 0, tzinfo=query.timezone.utc)
+
+    def setUp(self):
+        with_tz = mock.patch.dict(os.environ, {"TZ": "UTC"})
+        with_tz.start()
+        self.addCleanup(with_tz.stop)
+        import time
+        time.tzset()
+        self.addCleanup(time.tzset)
+
+    def test_recent_shows_the_clock(self):
+        self.assertEqual(query.ls_time("2026-12-25T08:05:00.123456Z",
+                                       self.NOW), "Dec 25 08:05")
+
+    def test_older_than_six_months_shows_the_year(self):
+        self.assertEqual(query.ls_time("2026-06-01T08:05:00Z", self.NOW),
+                         "Jun  1  2026")
+
+    def test_the_future_shows_the_year(self):
+        self.assertEqual(query.ls_time("2027-03-01T00:00:00Z", self.NOW),
+                         "Mar  1  2027")
+
+    def test_unparseable_or_missing(self):
+        self.assertEqual(query.ls_time("t", self.NOW), "?" * 12)
+        self.assertEqual(query.ls_time(None, self.NOW), "?" * 12)
+
+
+class LsAgainstGnuLsTests(unittest.TestCase):
+    """query ls -l, -lt, -ltr against a live GNU ls on a freshly stamped
+    tree of plain files (directories differ by design: no row, so ? fields
+    and the newest time beneath). Names are all lowercase because the
+    orders differ by design too: query sorts case-insensitively, as sumtag
+    walks, while GNU ls in the C locale sorts by byte. Skipped without GNU
+    ls or user xattrs."""
+
+    def test_matches_gnu_ls(self):
+        import shutil as sh
+        gnu = next((c for c in ("gnuls", "ls") if sh.which(c) and b"GNU" in
+                    subprocess.run([c, "--version"], capture_output=True
+                                   ).stdout), None)
+        if gnu is None:
+            self.skipTest("no GNU ls")
+        from sumtag import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = os.path.join(tmp, "tree")
+            os.mkdir(tree)
+            for name, data, mode in [("a.txt", b"hello\n", 0o644),
+                                     ("big.bin", b"\0" * 5000, 0o600),
+                                     ("run.sh", b"#!/bin/sh\n", 0o755),
+                                     ("z", b"", 0o640)]:
+                p = os.path.join(tree, name)
+                with open(p, "wb") as f:
+                    f.write(data)
+                os.chmod(p, mode)
+            os.utime(os.path.join(tree, "a.txt"), (0, 1577880000))  # 2020
+            os.utime(os.path.join(tree, "z"), (0, 1577880000))      # a tie
+            os.link(os.path.join(tree, "a.txt"), os.path.join(tree, "c"))
+            db = os.path.join(tmp, "db.sqlite")
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(["-q", "--sum", "--locate", "--database", db,
+                               tree])
+            if rc != 0:
+                self.skipTest("could not stamp (no user xattrs here?)")
+            for flags in ("-l", "-lt", "-ltr", "-lr"):
+                _, ours, _ = _run(["--database", db, "ls", flags, tree])
+                real = subprocess.run(
+                    [gnu, flags, tree], capture_output=True, text=True,
+                    env={**os.environ, "LC_ALL": "C"}).stdout
+                # Drop GNU's "total" line and ACL/SELinux markers (+ .) on
+                # the mode, which the database never records.
+                real = [line.split() for line in real.splitlines()[1:]]
+                for cols in real:
+                    cols[0] = cols[0].rstrip("+.")
+                self.assertEqual([line.split() for line in ours.splitlines()],
+                                 real, flags)
+
+
+class InputrcTests(unittest.TestCase):
+    """Under GNU readline, query reads ~/.inputrc as program "query" and
+    inherits its completion variables. Run in a child process so neither
+    readline's state nor the developer's own ~/.inputrc leaks in."""
+
+    def test_if_query_sections_apply(self):
+        code = (
+            "import readline\n"
+            "if 'libedit' in (readline.__doc__ or ''):\n"
+            "    print('libedit'); raise SystemExit\n"
+            "from sumtag import query\n"
+            "s = query.Settings({})\n"
+            "query._adopt_inputrc(readline, s)\n"
+            "print(s.readline['completion-ignore-case'],"
+            " s.readline['completion-map-case'], s.ignore_case())\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = os.path.join(tmp, "inputrc")
+            with open(rc, "w") as f:
+                f.write("$if Python\nset completion-map-case on\n$endif\n"
+                        "$if query\nset completion-ignore-case on\n$endif\n")
+            try:
+                out = subprocess.run(
+                    [sys.executable, "-c", code], capture_output=True,
+                    text=True, timeout=30,
+                    env={**os.environ, "INPUTRC": rc, "HOME": tmp}).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                self.skipTest("could not run a child Python")
+        if out.strip() == "libedit" or not out.strip():
+            self.skipTest("no GNU readline here")
+        # $if Python was read at import (readline names itself "python"
+        # then), so its map-case stays on; $if query is read after the
+        # rename.
+        self.assertEqual(out.strip(), "True True (True, True)")
 
 
 if __name__ == "__main__":

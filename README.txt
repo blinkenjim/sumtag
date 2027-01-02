@@ -108,6 +108,7 @@ workers, default all CPUs; --jobs 1 serial).
 QUERY -- ask the database questions (subcommands, like zpool)
 
     query --database DB [--database DB...] du [-a] [--sort name|size] PATH...
+    query --database DB [--database DB...] ls [-ltrFa] PATH...
     query --database DB [--database DB...] -i
     query --database db.sqlite du /Volumes/tank1/photos
     query --database db.sqlite du --sort size /Volumes/tank1
@@ -123,8 +124,12 @@ reports on it.  Piped input runs without prompts.
 
 Settings are standing option defaults: "set sort size" in ~/.queryrc (read on
 every run) or at the prompt (this session only) makes size order the default
-for du; an explicit --sort always wins, and "set" alone lists the settings.
-QUERYRC names another file; empty means none.
+for du, and "set classify on" (or auto: only to a terminal) makes -F the
+default for ls; an explicit option (--sort, -F, --no-classify) always wins,
+and "set" alone lists the settings.  QUERYRC names another file; empty means
+none.  Tab completion follows ~/.inputrc's completion-ignore-case (GNU
+readline reads the file as program "query"); "set completion-ignore-case on"
+does the same where it can't, as under macOS's libedit.
 
 du prints each PATH's immediate children and then PATH itself, each as a
 du -h size, the plain byte count, and the path.  Sizes are simple sums of
@@ -132,6 +137,11 @@ the sizes sumtag recorded (--locate runs record them; a file without one
 counts as 0, with a note on stderr).  Like ls, names beginning with '.' are
 not listed without -a, but still count in the total.  --sort size lists the
 largest children first.  Read-only; works with the drive unmounted.
+
+ls lists a directory's children (columns to a terminal), with -l, -t, -r,
+-F, and -a as in ls.  -l shows what sumtag --locate recorded (? where it
+recorded nothing); a directory, which has no record of its own, shows the
+total size beneath it and the newest file time beneath it.
 
 EXIT STATUS
     0 nothing to report; 1 found something (corruption, stale rows,

@@ -16,6 +16,15 @@ query \- ask a sumtag database questions
 .BI \-\-database " DB"
 .RB [ \-\-database
 .IR DB " ...\&]"
+.B ls
+.RB [ \-ltrFa ]
+.RB [ \-\-no\-classify ]
+.I PATH\&...
+.br
+.B query
+.BI \-\-database " DB"
+.RB [ \-\-database
+.IR DB " ...\&]"
 .BR \-i " | " \-\-interactive
 .SH DESCRIPTION
 .B query
@@ -44,6 +53,10 @@ Subcommands:
 .B du
 The sizes of a path and its immediate children, in the manner of
 .BR du (1).
+.TP
+.B ls
+A directory's contents, in the manner of a simple
+.BR ls (1).
 .SH QUERY DU
 For each
 .IR PATH ,
@@ -160,7 +173,7 @@ the
 setting decides (see
 .BR SETTINGS ),
 and by default that is name order.
-.SH OUTPUT
+.SH DU OUTPUT
 One line per entry on standard output:
 .PP
 .EX
@@ -175,6 +188,126 @@ decimal place below 10; always rounded up, carrying into the next unit at
 is the size in bytes. Both columns are right-aligned within each
 .IR PATH 's
 block. The third is the path.
+.SH QUERY LS
+For each
+.I PATH
+that is a directory,
+.B query ls
+lists the names of its immediate children; a
+.I PATH
+that is a file is listed as given. What counts as a file or a directory is
+what
+.B query du
+counts (see
+.BR "Files and directories" ,
+above). Names are in the same case-insensitive order as
+.BR "query du" ,
+and names beginning with a dot are listed only with
+.BR \-a .
+To a terminal the names are laid out in columns; otherwise, one per line.
+.PP
+With several
+.IR PATH s,
+the files come first, then each directory in the order given under a
+.IB PATH :
+heading, with blank lines between, as
+.BR ls (1)
+lays them out.
+.SS Long listing
+.B \-l
+prints one line per entry:
+.PP
+.EX
+\-rw\-r\-\-r\-\- 1 jim staff 5000 Jun 17  2020 notes.txt
+d????????? ? ?   ?     42107 Jan  1 12:34 photos
+.EE
+.PP
+For a file these are the mode, link count, owner, group, size, and
+modification time that
+.B sumtag
+recorded. Owner and group are names where this machine knows the numbers,
+and the numbers otherwise. Only
+.B sumtag \-\-locate
+records the mode, links, owner, group, and size; a field it never recorded
+shows as
+.BR ? ,
+and a note on standard error says so. The time is shown as
+.BR ls (1)
+shows it, in local time: the clock within the last six months, the year
+otherwise.
+.PP
+A directory has no record of its own in the database, so its mode, links,
+owner, and group show as
+.BR ? .
+Its size is the total of the files beneath it, as
+.B query du
+reports it, and its time is the newest modification time among the files
+beneath it \(em a stand-in for the directory's own time, not the same
+thing.
+.PP
+Neither the ACL marker
+.RB ( + )
+nor the
+.B total
+line of
+.BR ls (1)
+appears: the database records neither.
+.SS Speed
+A plain listing, or
+.BR \-F ,
+reads one index entry per child, so it is quick on any directory.
+.B \-l
+and
+.B \-t
+need the size and newest time beneath every child directory, which costs
+what
+.B query du
+costs: a read of every file record beneath
+.IR PATH .
+.SH LS OPTIONS
+These go after
+.BR ls ,
+and combine as in
+.BR ls (1)
+.RB ( \-ltr ).
+.TP
+.B \-l
+The long listing, above.
+.TP
+.B \-t
+Sort by time, newest first, with the name breaking ties. A directory's time
+is the newest among the files beneath it.
+.TP
+.B \-r
+Reverse the order.
+.TP
+.BR \-F ", " \-\-classify
+Append
+.B /
+to a directory and
+.B *
+to a file whose recorded mode is executable. These come from the database
+alone, so there is no
+.B @
+\(em a symbolic link is never recorded. Without
+.B \-F
+or
+.BR \-\-no\-classify ,
+the
+.B classify
+setting decides (see
+.BR SETTINGS );
+by default, no indicators.
+.TP
+.B \-\-no\-classify
+No indicators, whatever the
+.B classify
+setting says. If both this and
+.B \-F
+are given, the later one wins.
+.TP
+.BR \-a ", " \-\-all
+Also list names beginning with a dot.
 .SH INTERACTIVE MODE
 With
 .BR \-i ,
@@ -202,11 +335,15 @@ beginning with
 are ignored. Relative paths are taken against the current directory, and
 at the prompt
 .B du
+or
+.B ls
 with no
 .I PATH
 reports on the current directory, as
 .BR du (1)
-does.
+and
+.BR ls (1)
+do.
 .PP
 A mistake \(em an unknown command, a bad option, a path in no database
 \(em prints its usual message and returns to the prompt.
@@ -303,6 +440,37 @@ keys, and Up and Down recall earlier lines. The history is kept between
 sessions in
 .IR ~/.query_history .
 .PP
+Where Python uses GNU readline, as on Linux,
+.B query
+reads
+.I ~/.inputrc
+(or
+.BR $INPUTRC )
+like any readline program, under the name
+.BR query ,
+so
+.B "$if query"
+sections apply to it. (Python reads the file once itself, as
+.BR python ,
+before
+.B query
+starts, so
+.B "$if Python"
+sections apply too.) Tab completion follows
+.IR ~/.inputrc 's
+.B completion\-ignore\-case
+and
+.B completion\-map\-case
+unless the
+.B completion\-ignore\-case
+setting says otherwise (see
+.BR SETTINGS ).
+Where Python uses libedit instead, as it usually does on macOS,
+.I ~/.inputrc
+is not read; libedit's
+.I ~/.editrc
+has no equivalent, and the setting is the way to ignore case.
+.PP
 When standard input is not a terminal
 .RB ( "query \-\-database db.sqlite \-i < commands.txt" ),
 no prompts are printed and no history is kept: the lines are simply run in
@@ -343,8 +511,51 @@ at the prompt, then
 .IR ~/.queryrc ,
 then the subcommand's built-in default. A subcommand's help
 .RB ( "du \-h" )
-shows the default in force and where it came from. So far there is one
-setting:
+shows the default in force and where it came from. A setting applies to
+every subcommand that has its option, and the others ignore it. The
+settings:
+.TP
+.B classify
+The default for
+.BR "ls \-F" :
+.B on
+(always add indicators),
+.B off
+(never), or
+.B auto
+(only when standard output is a terminal, so that a pipe gets plain names
+\(em GNU
+.BR ls 's
+.BR \-\-classify=auto ).
+.B default
+restores the built-in, which is off.
+.B ls \-\-no\-classify
+overrides the setting for one command.
+.TP
+.B completion\-ignore\-case
+Whether Tab completion at the interactive prompt ignores case:
+.B on
+or
+.BR off .
+A match takes its own spelling, so
+.B "du /saturn/my"
+completes to
+.BR "/saturn/My\e Photos/" ;
+only the last part of a path is matched this way, as in readline itself.
+.B default
+follows
+.IR ~/.inputrc 's
+.B completion\-ignore\-case
+where readline's settings can be read, and is off elsewhere;
+.B set
+shows which. With case ignored,
+.IR ~/.inputrc 's
+.B completion\-map\-case
+also treats
+.B \-
+and
+.B _
+as the same.
 .TP
 .B sort
 The default for the subcommands'
@@ -375,6 +586,10 @@ Settings, read on every run (see
 .TP
 .I ~/.query_history
 The interactive prompt's line history.
+.TP
+.I ~/.inputrc
+Line-editing settings, read by GNU readline (see
+.BR "Editing and history" ).
 .SH EXIT STATUS
 .TP
 .B 0
@@ -401,7 +616,7 @@ These describe a single subcommand run from the command line; for
 see
 .BR "INTERACTIVE MODE" .
 A broken pipe, such as
-.BR "query ... du ... | head" ,
+.BR "query ... ls ... | head" ,
 ends the run quietly.
 .SH EXAMPLES
 The size of a directory and of each thing in it:
@@ -431,16 +646,24 @@ query \-\-database tank1.sqlite \-\-database tank2.sqlite \e
     du /Volumes/tank1 /Volumes/tank2
 .EE
 .PP
+What is in a directory, newest first, without mounting the drive:
+.PP
+.EX
+query \-\-database archive.sqlite ls \-lt /Volumes/tank1/photos
+.EE
+.PP
 Several questions against one opening of the databases:
 .PP
 .EX
 query \-\-database archive.sqlite \-i
 .EE
 .PP
-Always list the largest entries first:
+Always list the largest entries first, and mark directories in listings
+shown on a terminal:
 .PP
 .EX
 echo \(aqset sort size\(aq >> ~/.queryrc
+echo \(aqset classify auto\(aq >> ~/.queryrc
 .EE
 .SH SEE ALSO
 .BR bash (1),

@@ -21,6 +21,7 @@ a "CWD > " prompt instead, with a current directory of its own (cd,
 pushd, popd, dirs, pwd); -i with a subcommand is an error. Subcommands so far:
 
     du    sizes of a path and its immediate children, like du(1)
+    ls    a directory's contents, like a simple ls(1): -l -t -r -F -a
 
 query du (added 2027-01-01, design settled in discussion that day):
 
@@ -85,12 +86,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import grp
 import os
+import pwd
 import shlex
 import shutil
 import sqlite3
+import stat
 import sys
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 EXIT_OK = 0
 EXIT_UNKNOWN = 1        # some PATH is in no database
@@ -131,18 +137,41 @@ def du_human(n: int) -> str:
         scale *= 1024
 
 
+# The columns one file row contributes, in this order (Tally.take).
+_ROW = "size, mode, nlink, uid, gid, file_mtime"
+
+
 @dataclass
 class Tally:
-    """One listed entry's accumulated size."""
+    """One listed entry: the accumulated size of the rows at or beneath
+    it, their newest mtime, and -- for a file -- its recorded stat
+    fields (ls -l). mode/nlink/uid/gid are None for a directory (it has
+    no row) or a file whose row --locate never filled in."""
     is_dir: bool
     files: int = 0      # rows counted
     size: int = 0       # sum of the known sizes
     unsized: int = 0    # rows with no recorded size (counted as 0)
+    mtime: str | None = None  # newest file_mtime (ISO 8601; sorts as text)
+    unstat: int = 0     # rows with no recorded stat fields (no --locate)
+    mode: int | None = None
+    nlink: int | None = None
+    uid: int | None = None
+    gid: int | None = None
 
-    def add(self, files: int, size: int, unsized: int) -> None:
+    def add(self, files: int, size: int, unsized: int,
+            mtime: str | None = None, unstat: int = 0) -> None:
         self.files += files
         self.size += size
         self.unsized += unsized
+        self.unstat += unstat
+        if mtime is not None and (self.mtime is None or mtime > self.mtime):
+            self.mtime = mtime
+
+    def take(self, size, mode, nlink, uid, gid, mtime) -> None:
+        """Add one file row (the _ROW columns)."""
+        self.add(1, size or 0, int(size is None), mtime, int(mode is None))
+        if not self.is_dir:
+            self.mode, self.nlink, self.uid, self.gid = mode, nlink, uid, gid
 
 
 @dataclass
@@ -178,26 +207,40 @@ def _is_sumtag_db(conn: sqlite3.Connection) -> bool:
 
 
 def _group(conn, mp_id: int, where: str, params: list, cut: int,
-           children: dict[str, Tally]) -> None:
+           children: dict[str, Tally], detail: bool = False) -> None:
     """Aggregate rows into ``children`` by the first component of
     rel_path[cut:], in SQL -- archive-scale trees are tens of millions of
     rows, and grouping in C beats a Python loop by a wide margin."""
+    # With ``detail`` (ls -l/-t), also the newest mtime and stat fields. A
+    # file child's group is its one row, so MAX() of a stat column is
+    # simply that file's value; for a directory child they are unused.
+    # du skips them: ~10% of a whole-mount scan, for columns it never uses.
+    extra = ("MAX(file_mtime), COUNT(*) - COUNT(mode), MAX(mode), "
+             "MAX(nlink), MAX(uid), MAX(gid)" if detail else
+             "NULL, 0, NULL, NULL, NULL, NULL")
     sql = f"""
         SELECT substr(t, 1, instr(t || '/', '/') - 1) AS child,
                MAX(instr(t, '/') > 0), COUNT(*),
-               COALESCE(SUM(size), 0), COUNT(*) - COUNT(size)
-          FROM (SELECT substr(rel_path, ?) AS t, size FROM files
+               COALESCE(SUM(size), 0), COUNT(*) - COUNT(size), {extra}
+          FROM (SELECT substr(rel_path, ?) AS t, size, file_mtime, mode,
+                       nlink, uid, gid FROM files
                  WHERE mountpoint_id = ? AND {where})
          GROUP BY child"""
-    for child, is_dir, files, size, unsized in conn.execute(
+    for (child, is_dir, files, size, unsized, mtime, unstat,
+         mode, nlink, uid, gid) in conn.execute(
             sql, [cut + 1, mp_id, *params]):
-        children.setdefault(child, Tally(bool(is_dir))).add(
-            files, size, unsized)
+        tally = children.setdefault(child, Tally(bool(is_dir)))
+        tally.add(files, size, unsized, mtime, unstat)
+        if not tally.is_dir:
+            tally.mode, tally.nlink, tally.uid, tally.gid = \
+                mode, nlink, uid, gid
 
 
-def answer(conn: sqlite3.Connection, target: str) -> Answer:
+def answer(conn: sqlite3.Connection, target: str,
+           detail: bool = False) -> Answer:
     """Everything one database knows at and immediately below ``target``
-    (a normalized absolute path)."""
+    (a normalized absolute path). Sizes always; with ``detail``, also each
+    child's newest mtime and a file child's stat fields (ls -l, ls -t)."""
     ans = Answer(None, {})
     for mp_id, mount in conn.execute("SELECT id, path FROM mountpoints"):
         mount = "/" + os.path.normpath(mount).lstrip("/")
@@ -207,46 +250,44 @@ def answer(conn: sqlite3.Connection, target: str) -> Answer:
         # The mount's own (non-escaping) rows.
         if rel_t == ".":
             _group(conn, mp_id, not_escaping, [_ESC_LO, _ESC_HI], 0,
-                   ans.children)
+                   ans.children, detail)
         elif not _escapes(rel_t):
             row = conn.execute(
-                "SELECT size FROM files WHERE mountpoint_id = ? "
-                "AND rel_path = ?", (mp_id, rel_t)).fetchone()
+                f"SELECT {_ROW} FROM files WHERE mountpoint_id = ? "
+                f"AND rel_path = ?", (mp_id, rel_t)).fetchone()
             if row is not None:
                 if ans.file is None:
                     ans.file = Tally(False)
-                ans.file.add(1, row[0] or 0, int(row[0] is None))
+                ans.file.take(*row)
             _group(conn, mp_id, "rel_path >= ? AND rel_path < ?",
-                   [rel_t + "/", rel_t + "0"], len(rel_t) + 1, ans.children)
+                   [rel_t + "/", rel_t + "0"], len(rel_t) + 1, ans.children,
+                   detail)
         else:
             below = _under(mount, target)
             if below:  # the mount sits beneath target: one child holds it
-                files, size, unsized = conn.execute(
+                files, size, unsized, mtime, unstat = conn.execute(
                     f"SELECT COUNT(*), COALESCE(SUM(size), 0), "
-                    f"COUNT(*) - COUNT(size) FROM files "
+                    f"COUNT(*) - COUNT(size), MAX(file_mtime), "
+                    f"COUNT(*) - COUNT(mode) FROM files "
                     f"WHERE mountpoint_id = ? AND {not_escaping}",
                     (mp_id, _ESC_LO, _ESC_HI)).fetchone()
                 if files:
                     name = below.split("/", 1)[0]
                     ans.children.setdefault(name, Tally(True)).add(
-                        files, size, unsized)
+                        files, size, unsized, mtime, unstat)
 
         # Escaping rows (the firmlink form): few, so placed one by one.
-        for rel, size in conn.execute(
-                "SELECT rel_path, size FROM files WHERE mountpoint_id = ? "
-                "AND rel_path >= ? AND rel_path < ?",
-                (mp_id, _ESC_LO, _ESC_HI)):
-            tail = _under(os.path.normpath(mount + "/" + rel), target)
+        for path, *row in _escaping_rows(conn, mp_id, mount):
+            tail = _under(path, target)
             if tail is None:
                 continue
-            tally = (1, size or 0, int(size is None))
             if tail == "":
                 if ans.file is None:
                     ans.file = Tally(False)
-                ans.file.add(*tally)
+                ans.file.take(*row)
             else:
                 name, sep, _ = tail.partition("/")
-                ans.children.setdefault(name, Tally(bool(sep))).add(*tally)
+                ans.children.setdefault(name, Tally(bool(sep))).take(*row)
     return ans
 
 
@@ -267,12 +308,13 @@ def _has_own_rows(conn, mp_id: int) -> bool:
 
 
 def _escaping_rows(conn, mp_id: int, mount: str):
-    """The mount's escaping rows, as absolute paths (placed one by one, as
-    answer() places them)."""
-    for (rel,) in conn.execute(
-            "SELECT rel_path FROM files WHERE mountpoint_id = ? "
-            "AND rel_path >= ? AND rel_path < ?", (mp_id, _ESC_LO, _ESC_HI)):
-        yield os.path.normpath(mount + "/" + rel)
+    """The mount's escaping rows, each as (absolute path, *_ROW columns):
+    placed one by one, in Python."""
+    for rel, *row in conn.execute(
+            f"SELECT rel_path, {_ROW} FROM files WHERE mountpoint_id = ? "
+            f"AND rel_path >= ? AND rel_path < ?",
+            (mp_id, _ESC_LO, _ESC_HI)):
+        yield (os.path.normpath(mount + "/" + rel), *row)
 
 
 def _mounts(conn):
@@ -298,7 +340,7 @@ def probe(conn: sqlite3.Connection, target: str) -> tuple[bool, bool]:
                 (mp_id, rel_t + "/", rel_t + "0")).fetchone()[0] == 1
         elif _under(mount, target):  # target lies above the mount
             is_dir = is_dir or _has_own_rows(conn, mp_id)
-        for path in _escaping_rows(conn, mp_id, mount):
+        for path, *_ in _escaping_rows(conn, mp_id, mount):
             tail = _under(path, target)
             if tail == "":
                 is_file = True
@@ -307,19 +349,27 @@ def probe(conn: sqlite3.Connection, target: str) -> tuple[bool, bool]:
     return is_file, is_dir
 
 
-def child_names(conn: sqlite3.Connection, target: str, start: str = ""
-                ) -> dict[str, bool]:
-    """The names of ``target``'s immediate children that begin with
-    ``start``, each mapped to whether it is a directory.
+def children(conn: sqlite3.Connection, target: str, start: str = ""
+             ) -> dict[str, Tally]:
+    """``target``'s immediate children whose names begin with ``start``:
+    each a Tally giving only is_dir and, for a file, its recorded mode --
+    what completion and a plain ls (or ls -F) need. No sizes or times:
+    those need answer()'s summing pass.
 
     One index seek per child: from the first row at or after the prefix,
     take its first component, then jump past that child's whole subtree
     (to name + '0', '0' being the character after '/'), so a child holding
     a million files costs what a child holding one does."""
-    names: dict[str, bool] = {}
+    found: dict[str, Tally] = {}
 
-    def add(name: str, is_dir: bool) -> None:
-        names[name] = names.get(name, False) or is_dir
+    def add(name: str, is_dir: bool, mode: int | None = None) -> None:
+        tally = found.get(name)
+        if tally is None:
+            found[name] = tally = Tally(is_dir)
+        elif is_dir:
+            tally.is_dir, tally.mode = True, None
+        if not tally.is_dir and mode is not None:
+            tally.mode = mode
 
     for mp_id, mount in _mounts(conn):
         rel_t = os.path.relpath(target, mount)
@@ -338,29 +388,35 @@ def child_names(conn: sqlite3.Connection, target: str, start: str = ""
             at, op = want, ">="
             while True:
                 row = conn.execute(
-                    f"SELECT rel_path FROM files WHERE mountpoint_id = ? "
-                    f"AND rel_path {op} ? ORDER BY rel_path LIMIT 1",
+                    f"SELECT rel_path, mode FROM files WHERE mountpoint_id "
+                    f"= ? AND rel_path {op} ? ORDER BY rel_path LIMIT 1",
                     (mp_id, at)).fetchone()
                 if row is None or not row[0].startswith(want):
                     break
-                rel = row[0]
+                rel, mode = row
                 name, sep, _ = rel[len(prefix):].partition("/")
                 if prefix == "" and name == "..":  # escaping: placed below
                     at, op = _ESC_HI, ">="
                     continue
                 if name:
-                    add(name, bool(sep))
+                    add(name, bool(sep), None if sep else mode)
                 if sep:
                     at, op = prefix + name + "0", ">="
                 else:
                     at, op = rel, ">"
-        for path in _escaping_rows(conn, mp_id, mount):
+        for path, _size, mode, *_ in _escaping_rows(conn, mp_id, mount):
             tail = _under(path, target)
             if tail:
                 name, sep, _ = tail.partition("/")
                 if name.startswith(start):
-                    add(name, bool(sep))
-    return names
+                    add(name, bool(sep), None if sep else mode)
+    return found
+
+
+def child_names(conn: sqlite3.Connection, target: str, start: str = ""
+                ) -> dict[str, bool]:
+    """``children()`` reduced to name -> is a directory."""
+    return {n: t.is_dir for n, t in children(conn, target, start).items()}
 
 
 # How often (in SQLite virtual-machine operations) a long query hands control
@@ -497,6 +553,207 @@ def _print_answer(target: str, ans: Answer, sort: str | None,
               file=sys.stderr)
 
 
+# --- query ls -----------------------------------------------------------------
+#
+# query ls (added 2027-01-01, design settled in discussion that day): a
+# simplified ls(1) over what the databases know, with -l, -t, -r, -F, -a.
+#
+#   A directory PATH lists its immediate children by name; a file PATH lists
+#   itself, as given. With several PATHs, files come first (sorted like any
+#   listing), then each directory in the order given, under a "PATH:"
+#   heading, blank lines between (ls's layout).
+#   Columns to a terminal, one name per line otherwise; -l is always one
+#   entry per line. Dot-names only with -a.
+#
+#   -l: mode, links, owner, group, size, mtime, name. Files show their
+#   recorded stat fields (--locate runs record them; missing ones show as
+#   ?, with one note on stderr); owner and group are names when this
+#   machine knows the ids, else numbers. A directory has no row, so its
+#   mode, links, owner, and group show as ?; its size is the total of the
+#   files beneath it (as du) and its time the newest file mtime beneath it
+#   -- a stand-in for the directory's own, documented as such.
+#   -t: newest first, by that same time; -r reverses whatever order.
+#   -F: / for a directory, * for a file whose recorded mode is executable;
+#   from the database alone (query never touches the filesystem), so no @.
+#   The classify setting (on|off|auto) makes it the default; --no-classify
+#   turns it off for one command.
+#
+#   Cost: plain ls and ls -F make one index seek per child (children());
+#   -l and -t need sizes and times beneath each child directory, which is
+#   du's summing pass (answer(detail=True)).
+#
+#   Several databases and exit codes follow du: a PATH two databases know
+#   is refused; 0 / 1 (some PATH in no database) / 2 (error).
+
+_SIX_MONTHS = timedelta(days=365.2425 / 2)
+
+
+def _tty() -> bool:
+    return sys.stdout.isatty()
+
+
+def _indicator(t: Tally) -> str:
+    if t.is_dir:
+        return "/"
+    if t.mode is not None and stat.S_ISREG(t.mode) and t.mode & 0o111:
+        return "*"
+    return ""
+
+
+def _owner(uid: int | None) -> str:
+    if uid is None:
+        return "?"
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
+        return str(uid)
+
+
+def _group_name(gid: int | None) -> str:
+    if gid is None:
+        return "?"
+    try:
+        return grp.getgrgid(gid).gr_name
+    except (KeyError, OverflowError):
+        return str(gid)
+
+
+def ls_time(mtime: str | None, now: datetime | None = None) -> str:
+    """An ISO 8601 UTC timestamp as ls -l shows it, in local time: "Jan  1
+    12:34" within the last six months, else "Jan  1  2025"."""
+    if mtime is None:
+        return "?" * 12
+    try:
+        when = datetime.fromisoformat(mtime.replace("Z", "+00:00"))
+    except ValueError:
+        return "?" * 12
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    local = when.astimezone()
+    recent = now - _SIX_MONTHS < when <= now
+    tail = f"{local:%H:%M}" if recent else f" {local.year}"
+    return f"{local:%b} {local.day:>2} {tail}"
+
+
+def _ordered(entries: list[tuple[str, Tally]], args) -> list[tuple[str, Tally]]:
+    entries = sorted(entries, key=lambda e: _walker_key(e[0]))
+    if args.time:  # newest first; stable, so names break ties
+        entries.sort(key=lambda e: e[1].mtime or "", reverse=True)
+    if args.reverse:
+        entries.reverse()
+    return entries
+
+
+def _long_lines(entries: list[tuple[str, Tally]], args) -> list[str]:
+    rows = []
+    for name, t in entries:
+        if t.is_dir:
+            cols = ["d?????????", "?", "?", "?", str(t.size)]
+        else:
+            cols = [stat.filemode(t.mode) if t.mode is not None
+                    else "-?????????",
+                    "?" if t.nlink is None else str(t.nlink),
+                    _owner(t.uid), _group_name(t.gid),
+                    "?" if t.unsized else str(t.size)]
+        rows.append((cols, ls_time(t.mtime),
+                     name + (_indicator(t) if args.classify else "")))
+    width = [max(len(r[0][i]) for r in rows) for i in range(5)]
+    return [f"{c[0]} {c[1]:>{width[1]}} {c[2]:<{width[2]}} "
+            f"{c[3]:<{width[3]}} {c[4]:>{width[4]}} {when} {name}"
+            for c, when, name in rows]
+
+
+def _print_block(entries: list[tuple[str, Tally]], args) -> None:
+    entries = _ordered(entries, args)
+    if not entries:
+        return
+    if args.long:
+        lines = _long_lines(entries, args)
+    else:
+        names = [n + (_indicator(t) if args.classify else "")
+                 for n, t in entries]
+        lines = (columns(names, shutil.get_terminal_size().columns)
+                 if _tty() else names)
+    print("\n".join(lines), flush=True)
+
+
+def _stat_note(given: str, entries: list[tuple[str, Tally]]) -> None:
+    """ls -l's counterpart of du's missing-size note: rows beneath what was
+    listed that --locate never filled in."""
+    rows = sum(t.files for _, t in entries)
+    missing = sum(max(t.unstat, t.unsized) for _, t in entries)
+    if not rows or not missing:
+        return
+    if missing >= rows:
+        print(f"query: {given}: No stat data available (sumtag --locate "
+              f"records it); those fields show as ?", file=sys.stderr)
+    else:
+        print(f"query: {given}: some files have no stat data (sumtag "
+              f"--locate records it); those fields show as ?",
+              file=sys.stderr)
+
+
+def _ls(args, conns: list[tuple[str, sqlite3.Connection]]) -> int:
+    detail = args.long or args.time
+    cwd = getattr(args, "cwd", None)
+    code = EXIT_OK
+    files: list[tuple[str, Tally]] = []  # (name as given, tally)
+    dirs: list[tuple[str, list[tuple[str, Tally]]]] = []
+    try:
+        with _interruptible():
+            for given in args.paths:
+                target = absolute(given, cwd)
+                known = [(db, conn, kind) for db, conn in conns
+                         if any(kind := probe(conn, target))]
+                if not known:
+                    print(f"query: {given}: not in any database",
+                          file=sys.stderr)
+                    code = max(code, EXIT_UNKNOWN)
+                    continue
+                if len(known) > 1:
+                    names = ", ".join(db for db, _, _ in known)
+                    print(f"query: {given}: known to more than one database "
+                          f"({names}); pass only one of them",
+                          file=sys.stderr)
+                    code = EXIT_ERRORS
+                    continue
+                _, conn, (_is_file, is_dir) = known[0]
+                if not is_dir:
+                    found = answer(conn, target, detail=True).file
+                    files.append((given, found))
+                    continue
+                kids = (answer(conn, target, detail=True).children if detail
+                        else children(conn, target))
+                dirs.append((given, [(n, t) for n, t in kids.items()
+                                     if args.all or not n.startswith(".")]))
+
+        headings = len(args.paths) > 1
+        first = True
+        if files:
+            _print_block(files, args)
+            if args.long:
+                _stat_note(", ".join(g for g, _ in files), files)
+            first = False
+        for given, entries in dirs:  # directories in the order given
+            if not first:
+                print()
+            if headings:
+                print(f"{given}:", flush=True)
+            _print_block(entries, args)
+            if args.long:
+                _stat_note(given, entries)
+            first = False
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    except sqlite3.DatabaseError as e:
+        print(f"query: {e}", file=sys.stderr)
+        return EXIT_ERRORS
+    return code
+
+
 def _add_subcommands(sub, prefix: str, interactive: bool = False) -> None:
     """Define every subcommand on ``sub``. Shared by the command line and
     the interactive prompt, so a subcommand parses exactly the same in
@@ -523,20 +780,59 @@ def _add_subcommands(sub, prefix: str, interactive: bool = False) -> None:
                     help="a file or directory, spelled as sumtag recorded it")
     du.set_defaults(func=_du)
 
+    ls = sub.add_parser(
+        "ls", prog=f"{prefix}ls",
+        help="list a directory's contents, like a simple ls(1)",
+        description="List each PATH: a directory's immediate children, or "
+                    "a file itself, from what the database recorded. A "
+                    "directory's size (-l) is the total beneath it and its "
+                    "time the newest file time beneath it."
+                    + (" With no PATH, the current directory."
+                       if interactive else ""))
+    ls.add_argument("-l", dest="long", action="store_true",
+                    help="long listing: mode, links, owner, group, size, "
+                         "time, name (? where the database has no value)")
+    ls.add_argument("-t", dest="time", action="store_true",
+                    help="sort by time, newest first")
+    ls.add_argument("-r", dest="reverse", action="store_true",
+                    help="reverse the order")
+    ls.add_argument("-F", "--classify", dest="classify",
+                    action="store_const", const=True, default=None,
+                    help=_CLASSIFY_HELP)
+    ls.add_argument("--no-classify", dest="classify",
+                    action="store_const", const=False,
+                    help="no indicators, whatever the classify setting says")
+    ls.add_argument("-a", "--all", action="store_true",
+                    help="also list entries whose names begin with '.'")
+    ls.add_argument("paths", metavar="PATH", nargs="*" if interactive else "+",
+                    default=["."],
+                    help="a file or directory, spelled as sumtag recorded it")
+    ls.set_defaults(func=_ls)
+
 
 # --- Settings -----------------------------------------------------------------
 #
 # Settings (added 2027-01-01, design settled in discussion that day): standing
-# defaults for the commands' options, so far only `sort`. They come from
+# defaults -- `sort` and `classify` for the commands' options, and
+# `completion-ignore-case` for Tab completion at the prompt (which otherwise
+# follows ~/.inputrc where GNU readline's settings can be read; see
+# _adopt_inputrc). They come from
 # ~/.queryrc (both modes) and from `set` at the prompt, never from the one-shot
 # command line -- there, an option on the command itself says it better.
 #
-#   Precedence: a command's own --sort, then `set` at the prompt, then
-#   ~/.queryrc, then the command's built-in order (du: name).
-#   `set sort KEY` is checked against every command's sort keys, so a typo
-#   fails; a command lacking KEY keeps its built-in order. `set sort default`
-#   restores the built-in. Prompt changes last for the session only: query
-#   never writes ~/.queryrc.
+#   Precedence: a command's own option, then `set` at the prompt, then
+#   ~/.queryrc, then the command's built-in default.
+#   sort KEY: the default for --sort (du). Checked against every command's
+#   sort keys, so a typo fails; a command lacking KEY keeps its built-in
+#   order (name).
+#   classify on|off|auto (added 2027-01-01, same day): the default for -F
+#   (ls). auto is GNU's --classify=auto: indicators only when standard
+#   output is a terminal, so a pipe gets plain names. --no-classify turns
+#   it off for one command, the way --sort name overrides sort size.
+#   VALUE default restores a setting's built-in (sort: name; classify: off).
+#   A setting applies to every command that has its option and is ignored
+#   by the rest. Prompt changes last for the session only: query never
+#   writes ~/.queryrc.
 #   ~/.queryrc holds set lines, blank lines, and # comments. A bad line is
 #   reported (query: ~/.queryrc:3: ...) and skipped; the run goes on.
 #   QUERYRC names another file instead; empty means none (scripts, tests).
@@ -546,6 +842,8 @@ _SORT_DEFAULT = "name"  # every command's built-in order, so far
 _SORT_HELP = {  # each command's --sort help, before the effective default
     "du": "order the children: name, or size (largest first)",
 }
+_CLASSIFY_VALUES = ("on", "off", "auto")
+_CLASSIFY_HELP = "append / to directories and * to executables"
 
 
 def _sort_keys(sub: argparse.ArgumentParser) -> list[str]:
@@ -555,27 +853,51 @@ def _sort_keys(sub: argparse.ArgumentParser) -> list[str]:
     return []
 
 
+def _has_classify(sub: argparse.ArgumentParser) -> bool:
+    return any("--classify" in a.option_strings for a in sub._actions)
+
+
 class Settings:
     """The session's settings, each with where its value came from."""
 
-    NAMES = ("sort",)
+    NAMES = ("classify", "completion-ignore-case", "sort")
 
     def __init__(self, commands: dict[str, argparse.ArgumentParser]):
         # The sort keys any command knows: what `set sort` accepts.
         self.keys = sorted({k for sub in commands.values()
                             for k in _sort_keys(sub)})
-        self.values: dict[str, str | None] = {"sort": None}  # None: built in
-        self.sources = {"sort": "built in"}
+        # A value of None means the built-in default.
+        self.values: dict[str, str | None] = dict.fromkeys(self.NAMES)
+        self.sources = dict.fromkeys(self.NAMES, "built in")
         self._parsers: list[dict[str, argparse.ArgumentParser]] = []
+        # What GNU readline's own completion-ignore-case / completion-map-case
+        # say (from ~/.inputrc), when they can be read: the built-in default
+        # for completion-ignore-case follows them. None: not readable (no
+        # terminal, or libedit, as on macOS) -- then off.
+        self.readline: dict[str, bool | None] = {
+            "completion-ignore-case": None, "completion-map-case": None}
+
+    def choices(self, name: str) -> list[str]:
+        """What ``set name`` accepts (for completion)."""
+        values = {"sort": self.keys, "classify": list(_CLASSIFY_VALUES),
+                  "completion-ignore-case": ["on", "off"]}[name]
+        return [*values, "default"]
 
     def check(self, name: str, value: str) -> str | None:
         """Why ``set name value`` is refused, or None."""
         if name not in self.NAMES:
             return (f"no such setting: {name} "
                     f"(settings: {', '.join(self.NAMES)})")
-        if value != "default" and value not in self.keys:
+        if value == "default":
+            return None
+        if name == "sort" and value not in self.keys:
             return (f"{name}: no command sorts by {value!r} "
                     f"(keys: {', '.join(self.keys)}, or default)")
+        if name == "classify" and value not in _CLASSIFY_VALUES:
+            return (f"{name}: expected on, off, auto, or default, not "
+                    f"{value!r}")
+        if name == "completion-ignore-case" and value not in ("on", "off"):
+            return f"{name}: expected on, off, or default, not {value!r}"
         return None
 
     def set(self, name: str, value: str, source: str) -> None:
@@ -584,18 +906,39 @@ class Settings:
         self.describe()
 
     def show(self, name: str) -> str:
-        return (f"{name} = {self.values[name] or 'default'}  "
-                f"({self.sources[name]})")
+        source = self.sources[name]
+        if name == "completion-ignore-case" and self.values[name] is None:
+            inherited = self.readline[name]
+            source += (": off" if inherited is None else
+                       f", following readline: {'on' if inherited else 'off'}")
+        return f"{name} = {self.values[name] or 'default'}  ({source})"
+
+    def ignore_case(self) -> tuple[bool, bool]:
+        """(ignore case, and treat - and _ alike) for Tab completion: the
+        setting if given, else readline's (~/.inputrc), else off.
+        completion-map-case comes from readline only, and only matters
+        while case is ignored -- as in readline itself."""
+        value = self.values["completion-ignore-case"]
+        on = (value == "on" if value is not None
+              else bool(self.readline["completion-ignore-case"]))
+        return on, on and bool(self.readline["completion-map-case"])
 
     def sort_for(self, sub: argparse.ArgumentParser) -> str | None:
         """The setting's sort key, if this command has it."""
         value = self.values["sort"]
         return value if value in _sort_keys(sub) else None
 
+    def classify(self) -> bool:
+        """Whether the classify setting asks for indicators, now."""
+        value = self.values["classify"]
+        return value == "on" or (value == "auto" and _tty())
+
     def apply(self, args, sub: argparse.ArgumentParser) -> None:
         """Fill in what the command line left unset."""
         if getattr(args, "sort", "") is None:
             args.sort = self.sort_for(sub)
+        if getattr(args, "classify", "") is None:
+            args.classify = self.classify()
 
     def attach(self, parsers: dict[str, argparse.ArgumentParser]) -> None:
         """Keep these commands' help showing the effective defaults."""
@@ -606,13 +949,20 @@ class Settings:
         for parsers in self._parsers:
             for name, sub in parsers.items():
                 for action in sub._actions:
-                    if "--sort" not in action.option_strings:
+                    if "--sort" in action.option_strings:
+                        key = self.sort_for(sub)
+                        where = f", {self.sources['sort']}" if key else ""
+                        help_ = (f"{_SORT_HELP[name]}; default: "
+                                 f"{key or _SORT_DEFAULT}{where}")
+                    elif "--classify" in action.option_strings:
+                        value = self.values["classify"]
+                        where = f", {self.sources['classify']}" if value \
+                            else ""
+                        help_ = (f"{_CLASSIFY_HELP}; default: "
+                                 f"{value or 'off'}{where}")
+                    else:
                         continue
-                    key = self.sort_for(sub)
-                    where = f", {self.sources['sort']}" if key else ""
-                    action.help = (f"{_SORT_HELP[name]}; default: "
-                                   f"{key or _SORT_DEFAULT}{where}"
-                                   ).replace("%", "%%")
+                    action.help = help_.replace("%", "%%")
 
 
 def load_rc(settings: Settings) -> None:
@@ -740,11 +1090,27 @@ class Session:
             is_file, is_dir = is_file or f, is_dir or d
         return is_file, is_dir
 
-    def names(self, path: str, start: str = "") -> dict[str, bool]:
+    def names(self, path: str, start: str = "", fold=None) -> dict[str, bool]:
+        """``path``'s children beginning with ``start`` -- exactly, or under
+        ``fold`` (completion's case folding) when given. A folded match
+        can't use one index range, so it looks up each spelling of the
+        first character (f, F) and filters the rest in Python."""
+        if fold is None:
+            prefixes = [start]
+        elif start:
+            c = start[0]
+            variants = {c, c.lower(), c.upper(), c.title()}
+            if c in "-_":
+                variants |= {"-", "_"}
+            prefixes = sorted(variants)
+        else:
+            prefixes = [""]
         names: dict[str, bool] = {}
         for _, conn in self.conns:
-            for name, is_dir in child_names(conn, path, start).items():
-                names[name] = names.get(name, False) or is_dir
+            for prefix in prefixes:
+                for name, is_dir in child_names(conn, path, prefix).items():
+                    if fold is None or fold(name).startswith(fold(start)):
+                        names[name] = names.get(name, False) or is_dir
         return names
 
     def _enter(self, command: str, given: str) -> str | None:
@@ -859,7 +1225,9 @@ def _prompt_parser() -> tuple[_PromptParser, dict[str, argparse.ArgumentParser]]
     set_.add_argument("setting", metavar="NAME", nargs="?",
                       help="a setting: " + ", ".join(Settings.NAMES))
     set_.add_argument("value", metavar="VALUE", nargs="?",
-                      help="for sort: a sort key, or default")
+                      help="for sort: a sort key; for classify: on, off, "
+                           "or auto; for completion-ignore-case: on or off; "
+                           "for any: default")
     set_.set_defaults(session_command="set")
     return parser, dict(sub.choices)
 
@@ -965,53 +1333,81 @@ def complete(line: str, text: str, subs: dict[str, argparse.ArgumentParser],
 
     The first word completes to a command; later words to the command's
     options, the values of the option just before them, or paths from the
-    databases (du: files and directories; cd, pushd: directories only).
-    As in a shell, names beginning with '.' are offered only once a '.'
-    has been typed."""
+    databases (du, ls: files and directories; cd, pushd: directories
+    only). As in a shell, names beginning with '.' are offered only once a
+    '.' has been typed.
+
+    With completion-ignore-case (the setting, or readline's), matching
+    ignores case -- and, with readline's completion-map-case, treats '-'
+    and '_' alike -- and the replacement takes the match's own spelling:
+    `du /tank/my` completes to `/tank/My\\ Photos/`. Only the part of the
+    word after its last unquoted space can be respelled (readline replaces
+    no more), so a match whose earlier part differs in case is dropped
+    rather than offered misspelled."""
     words, quote = _split_partial(line)
     word, before = words[-1], words[:-1]
+    ignore, map_case = (session.settings.ignore_case() if session
+                        else (False, False))
+
+    def fold(s: str) -> str:
+        s = s.casefold()
+        return s.replace("_", "-") if map_case else s
+
+    def match(c: str) -> bool:
+        return fold(c).startswith(fold(word)) if ignore else c.startswith(word)
+
+    # The typed part readline will replace (text) as a tail of the word's
+    # value: text minus an opening quote, when text holds no escapes.
+    tail = text[1:] if quote and text.startswith(quote) else text
+    respell = ignore and "\\" not in tail and word.endswith(tail)
+    kept = len(word) - len(tail)  # value chars before text: stay as typed
 
     def finish(cands: list[tuple[str, str]]) -> list[str]:
         """(completed word, what follows it) -> replacements for text."""
         closing = quote or ""
-        return [text + _quote(c[len(word):], quote)
-                + (after if after == "/" else closing + after)
-                for c, after in cands]
+        out = []
+        for c, after in cands:
+            end = after if after == "/" else closing + after
+            if c.startswith(word):  # typed exactly: just add the rest
+                out.append(text + _quote(c[len(word):], quote) + end)
+            elif respell and c[:kept] == word[:kept] and \
+                    len(fold(c[:len(word)])) == len(fold(word)):
+                out.append(text[:len(text) - len(tail)]
+                           + _quote(c[kept:], quote) + end)
+        return out
 
     if not before:
         names = sorted(set(subs) | {"exit", "help", "quit"})
-        return finish([(n, " ") for n in names if n.startswith(word)])
+        return finish([(n, " ") for n in names if match(n)])
     first = before[0]
     if first == "help":
-        return finish([(n, " ") for n in sorted(subs) if n.startswith(word)]
+        return finish([(n, " ") for n in sorted(subs) if match(n)]
                       if len(before) == 1 else [])
     sub = subs.get(first)
     if sub is None:
         return []
     opts = _options(sub)
     if opts.get(before[-1]):
-        return finish([(v, " ") for v in opts[before[-1]]
-                       if v.startswith(word)])
+        return finish([(v, " ") for v in opts[before[-1]] if match(v)])
     if word.startswith("-"):
-        return finish([(o, " ") for o in sorted(opts) if o.startswith(word)])
+        return finish([(o, " ") for o in sorted(opts) if match(o)])
     if first == "set":
         settings = session.settings if session else None
         if settings is None or len(before) > 2:
             return []
         if len(before) == 1:
-            return finish([(n, " ") for n in settings.NAMES
-                           if n.startswith(word)])
-        if before[1] == "sort":
-            return finish([(v, " ") for v in [*settings.keys, "default"]
-                           if v.startswith(word)])
+            return finish([(n, " ") for n in settings.NAMES if match(n)])
+        if before[1] in settings.NAMES:
+            return finish([(v, " ") for v in settings.choices(before[1])
+                           if match(v)])
         return []
     dirs_only = first in ("cd", "pushd")
-    if session is None or first not in ("du", "cd", "pushd") or \
+    if session is None or first not in ("du", "ls", "cd", "pushd") or \
             (dirs_only and len(before) > 1):
         return []
     head, sep, start = word.rpartition("/")
     base = absolute(head + sep or ".", session.cwd) if sep else session.cwd
-    found = session.names(base, start)
+    found = session.names(base, start, fold if ignore else None)
     return finish([(head + sep + n, "/" if d else " ")
                    for n, d in sorted(found.items(),
                                       key=lambda kv: _walker_key(kv[0]))
@@ -1090,6 +1486,38 @@ def run_line(line: str, session: Session, parser: _PromptParser,
     return True
 
 
+# Kept alive for as long as readline may point at it (the process).
+_READLINE_NAME = ctypes.create_string_buffer(b"query")
+
+
+def _adopt_inputrc(readline, settings: Settings) -> None:
+    """Under GNU readline (which reads ~/.inputrc, or $INPUTRC, by itself):
+    rename the program from Python's "python" to "query" and read the file
+    again, so `$if query` sections apply; then note the completion
+    variables query's own matching must honor (readline's apply only to
+    matching readline does itself). libedit (macOS's usual Python) reads
+    ~/.editrc instead and has no way to ask -- there this does nothing, and
+    the completion-ignore-case setting is the way in."""
+    if "libedit" in (readline.__doc__ or ""):
+        return
+    try:
+        lib = ctypes.CDLL(readline.__file__)
+        value = lib.rl_variable_value
+        value.restype, value.argtypes = ctypes.c_char_p, [ctypes.c_char_p]
+        ctypes.c_void_p.in_dll(lib, "rl_readline_name").value = \
+            ctypes.addressof(_READLINE_NAME)
+    except (OSError, AttributeError, ValueError):
+        return  # not a readline we can talk to: stay as we are
+    try:
+        readline.read_init_file()  # $INPUTRC or ~/.inputrc, now as "query"
+    except OSError:
+        pass  # no init file
+    for name in settings.readline:
+        setting = value(name.encode())
+        settings.readline[name] = (None if setting is None
+                                   else setting.decode() == "on")
+
+
 def interactive(conns, settings: Settings | None = None, stdin=None) -> int:
     """The prompt loop. Reads from ``stdin`` (default sys.stdin); prompts,
     line editing, history, and completion only when it is a terminal."""
@@ -1111,6 +1539,7 @@ def interactive(conns, settings: Settings | None = None, stdin=None) -> int:
         except ImportError:  # no readline on this platform: plain input()
             readline = None
     if readline is not None:
+        _adopt_inputrc(readline, settings)
         try:
             readline.read_history_file(HISTORY_FILE)
         except OSError:
