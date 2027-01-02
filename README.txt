@@ -1,11 +1,12 @@
 sumtag -- how to run the programs
 =================================
 
-Five commands ship here: sumtag, which stamps each file with an XXH3 checksum
-in the user.sumtag extended attribute, plus four experimental companions that
+Six commands ship here: sumtag, which stamps each file with an XXH3 checksum
+in the user.sumtag extended attribute, plus five experimental companions that
 read the database sumtag writes -- grouper (find near-identical directories),
 dedupe (delete redundant copies), dbmerge (combine per-volume databases),
-refind (find files and directories by name).
+refind (find files and directories by name), and query (ask the database
+questions, one subcommand each).
 
 INSTALL
 
@@ -25,8 +26,8 @@ own Python.  Plain pip install -e . is fine inside a venv you've activated.
 sumtag is not published on PyPI, so install from the checkout as above.
 
 From a checkout without installing, run python3 -m sumtag, -m sumtag.grouper,
--m sumtag.dedupe, -m sumtag.dbmerge, -m sumtag.refind -- same code, same
-behavior (xxhash must be importable).
+-m sumtag.dedupe, -m sumtag.dbmerge, -m sumtag.refind, -m sumtag.query --
+same code, same behavior (xxhash must be importable).
 
 SUMTAG -- stamp, verify, prune
 
@@ -104,13 +105,42 @@ Directories are known only through the stamped files beneath them.
 Read-only; works with the drive unmounted.  Searches in parallel (--jobs N
 workers, default all CPUs; --jobs 1 serial).
 
+QUERY -- ask the database questions (subcommands, like zpool)
+
+    query --database DB [--database DB...] du [-a] [--sort name|size] PATH...
+    query --database DB [--database DB...] -i
+    query --database db.sqlite du /Volumes/tank1/photos
+    query --database db.sqlite du --sort size /Volumes/tank1
+
+--database goes before the subcommand: every subcommand reads the databases.
+-i opens them once and reads commands at a prompt instead
+("/ > du /saturn -a --sort size"); exit, quit, or Ctrl-D leaves, Ctrl-C
+stops just the running command, Tab completes commands, options, and paths
+from the databases, and the history is kept in ~/.query_history.  The
+prompt has a current directory inside the databases, moved with cd, pushd,
+popd, dirs, and pwd (or cwd); relative paths follow it, and a bare du
+reports on it.  Piped input runs without prompts.
+
+Settings are standing option defaults: "set sort size" in ~/.queryrc (read on
+every run) or at the prompt (this session only) makes size order the default
+for du; an explicit --sort always wins, and "set" alone lists the settings.
+QUERYRC names another file; empty means none.
+
+du prints each PATH's immediate children and then PATH itself, each as a
+du -h size, the plain byte count, and the path.  Sizes are simple sums of
+the sizes sumtag recorded (--locate runs record them; a file without one
+counts as 0, with a note on stderr).  Like ls, names beginning with '.' are
+not listed without -a, but still count in the total.  --sort size lists the
+largest children first.  Read-only; works with the drive unmounted.
+
 EXIT STATUS
     0 nothing to report; 1 found something (corruption, stale rows,
     duplicates, or a completed merge); 2 errors or refusal; 130 interrupted
     -- Ctrl-C still prints the run summary.  refind alone follows grep:
-    0 matches found, 1 none, 2 error.
+    0 matches found, 1 none, 2 error.  query: 0 answered, 1 some PATH is in
+    no database, 2 error (query -i: 0 when the session ends).
 
-MORE -- man ./man/sumtag.1, and grouper.1, dedupe.1, dbmerge.1, refind.1
-(.txt and .pdf renderings sit beside them); CLAUDE.md holds the design
-rationale.  Tests: .venv/bin/python -m tests.harness and -m unittest discover
--s tests
+MORE -- man ./man/sumtag.1, and grouper.1, dedupe.1, dbmerge.1, refind.1,
+query.1 (.txt and .pdf renderings sit beside them); CLAUDE.md holds the
+design rationale.  Tests: .venv/bin/python -m tests.harness and -m unittest
+discover -s tests

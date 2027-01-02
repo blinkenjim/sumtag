@@ -1,0 +1,276 @@
+QUERY(1)			 User Commands			       QUERY(1)
+
+NAME
+       query - ask a sumtag database questions
+
+SYNOPSIS
+       query --database DB [--database DB ...] du [-a] [--sort name|size]
+       PATH...
+       query --database DB [--database DB ...] -i | --interactive
+
+DESCRIPTION
+       query answers questions from one or more sumtag(1) databases. Like
+       zpool(8) or apt-get(8), it takes a subcommand, and each subcommand takes
+       its own options. The databases are named first, with --database, before
+       the subcommand, since every subcommand reads them. With -i, no
+       subcommand is given on the command line; instead query opens the
+       databases and reads subcommands at a prompt (see INTERACTIVE MODE).  It
+       reads only the databases: it never computes a checksum, never reads an
+       extended attribute, and never touches the files being described, so the
+       drive holding them need not be mounted. Each database is opened read-
+       only and never created.
+
+       Subcommands:
+
+       du     The sizes of a path and its immediate children, in the manner of
+	      du(1).
+
+QUERY DU
+       For each PATH, query du prints the size of every immediate child of PATH
+       — its files and subdirectories, one level deep — and then the size of
+       PATH itself, last, as the total. A PATH that is a file prints a single
+       line.
+
+       As with ls(1), a child whose name begins with a dot (such as .git or
+       .DS_Store) is not listed unless -a is given. Its size still counts in
+       the total on PATH's own line, so that total is always the path's true
+       size, and the listed lines may add up to less. A PATH named explicitly
+       is always shown, whatever its name.
+
+       A size is a plain sum of the sizes the database recorded for the files
+       beneath a path. Nothing is added for disk blocks, partially filled
+       blocks, or the directories themselves, and a file with several hard-
+       linked names counts once per name.
+
+   Files and directories
+       A file is known when the database has a row for it. Directories are
+       derived: the database has no table of directories, so a directory is
+       known exactly when at least one stamped file lies somewhere beneath it.
+       Empty directories and files that were never stamped are invisible, and a
+       directory's size covers only its stamped files.
+
+       Paths are reconstructed as the recorded mount point joined with each
+       file's path relative to it, then normalized, so the macOS firmlink form
+       (a file under /Users recorded relative to /System/Volumes/Data) appears
+       where the user knows it. A path above a recorded mount point is a
+       directory too: /Volumes holds the mount point /Volumes/tank1 as its
+       child tank1.  Give each PATH spelled as sumtag recorded it; a relative
+       path is taken from the current directory.
+
+   Missing sizes
+       sumtag records file sizes only on a --locate run, so a file may have no
+       size in the database. Such a file counts as 0 bytes. If any file under a
+       PATH has no recorded size, query du reports some files have no size data
+       on standard error after that path's lines; if no file under it has one,
+       it reports No size data available.  instead. Run sumtag --locate
+       --database DB over the tree to record the sizes. Neither message changes
+       the exit status.
+
+OPTIONS
+       These options belong to query itself and go before the subcommand.
+
+       --database DB
+	      A sumtag database to read. Required. Repeat it when the paths
+	      were scanned into separate databases: each PATH is answered by
+	      the one database that knows it. A PATH known to more than one of
+	      the databases is refused, because they may disagree and summing
+	      both would count the same files twice. Every database is opened
+	      and checked before the subcommand runs, and the same database
+	      file given twice is refused.
+
+       -i, --interactive
+	      Open the databases, then read subcommands at a prompt instead of
+	      taking one from the command line. Giving a subcommand as well is
+	      an error.
+
+DU OPTIONS
+       These go after du.
+
+       -a, --all
+	      Also list children whose names begin with a dot. Without it they
+	      are omitted from the listing but still counted in the total.
+
+       --sort name|size
+	      Order each path's children: name lists them by name, case-
+	      insensitively — the order sumtag itself walks a tree in; size
+	      lists them largest first, with the name breaking ties. The path
+	      itself still comes last. Without --sort, the sort setting decides
+	      (see SETTINGS), and by default that is name order.
+
+OUTPUT
+       One line per entry on standard output:
+
+       1.5G  1610612736	 /Volumes/tank1/photos
+
+       The first column is the size exactly as GNU du -h --apparent-size prints
+       it: powers of 1024 with the suffixes K, M, G, T, and so on; one decimal
+       place below 10; always rounded up, carrying into the next unit at 1024
+       (1048575 bytes is 1.0M); and plain bytes below 1K. The second column is
+       the size in bytes. Both columns are right-aligned within each PATH's
+       block. The third is the path.
+
+INTERACTIVE MODE
+       With -i, query opens and checks the databases once, then prints a prompt
+       — the current directory (see Navigation, below), a space, and >, as in
+       /saturn > — and reads one command per line. Subcommands are typed
+       exactly as they would follow the databases on the command line:
+
+       / > du /saturn -a --sort size
+
+       Each command's output is followed by a new prompt. Lines are split into
+       words the way the shell splits them, so quoting works (du "/saturn/My
+       Photos"), but there are no wildcards, pipes, or redirections. Empty
+       lines, and lines beginning with #, are ignored. Relative paths are taken
+       against the current directory, and at the prompt du with no PATH reports
+       on the current directory, as du(1) does.
+
+       A mistake — an unknown command, a bad option, a path in no database —
+       prints its usual message and returns to the prompt.  help lists the
+       commands; help du or du -h shows a command's options.
+
+       exit, quit, Ctrl-D
+	      End the session.
+
+       Ctrl-C At the prompt, discard the line being typed. While a command is
+	      running, stop that command and return to the prompt; the session
+	      goes on.
+
+       Tab    Complete a command name, an option, an option's value (such as
+	      size after --sort), or a path, from what the databases know. A
+	      directory completes with a trailing / so the next Tab continues
+	      into it; cd and pushd complete only directories. As in a shell,
+	      names beginning with a dot are offered once a dot has been typed,
+	      and a name containing spaces is escaped to match how it is being
+	      typed (with backslashes, or inside an open quote).  Tab twice
+	      lists the choices.
+
+   Navigation
+       The session keeps a current directory of its own, inside the databases —
+       query never changes its real working directory. It starts as the
+       directory query was run from, if a database knows it, and otherwise as
+       /.  Only a directory some database knows can be entered: naming a file,
+       or a path no database knows, is refused, and the current directory stays
+       put.  These commands work only at the prompt:
+
+       cd [DIR]
+	      Change to DIR.  With no DIR, return to where the session started;
+	      cd - returns to the previous directory and prints it.
+
+       pushd [DIR]
+	      Save the current directory on the directory stack and change to
+	      DIR.  With no DIR, swap the current directory with the top of the
+	      stack. Prints the stack.
+
+       popd   Change to the directory on top of the stack, removing it. Prints
+	      the stack.
+
+       dirs   Print the current directory, then the saved ones, most recent
+	      first.
+
+       pwd, cwd
+	      Print the current directory.
+
+       These follow bash(1), without its +N and -N stack forms.
+
+   Settings
+       set [NAME [VALUE]]
+	      With no arguments, list every setting, its value, and where the
+	      value came from; with NAME alone, show that one; with a VALUE,
+	      change it for the rest of the session. See SETTINGS.
+
+   Editing and history
+       Lines can be edited with the usual readline(3) keys, and Up and Down
+       recall earlier lines. The history is kept between sessions in
+       ~/.query_history.
+
+       When standard input is not a terminal (query --database db.sqlite -i <
+       commands.txt), no prompts are printed and no history is kept: the lines
+       are simply run in order, which makes small scripts possible.
+
+       A session exits 0 when it ends, however its commands fared. It exits 2
+       without ever prompting if a database cannot be opened.
+
+SETTINGS
+       Settings are standing defaults for the subcommands' options. They come
+       from the file ~/.queryrc — read on every run, one-shot or interactive —
+       and from set at the interactive prompt; they cannot be given on the
+       one-shot command line, where an option on the subcommand itself says the
+       same thing.  ~/.queryrc holds lines of the form
+
+       set sort size
+
+       along with blank lines and lines beginning with #.  A line that is not a
+       valid set is reported, with the file and line number, and skipped; the
+       run goes on.  A change made with set at the prompt lasts for that
+       session only: query never writes ~/.queryrc.
+
+       An option given to a subcommand always wins; after that, a set at the
+       prompt, then ~/.queryrc, then the subcommand's built-in default. A
+       subcommand's help (du -h) shows the default in force and where it came
+       from. So far there is one setting:
+
+       sort   The default for the subcommands' --sort option: name or size, or
+	      default for each subcommand's built-in order. A key is accepted
+	      if any subcommand sorts by it; a subcommand that does not keeps
+	      its built-in order.
+
+ENVIRONMENT
+       QUERYRC
+	      The settings file to read instead of ~/.queryrc.	Set it empty to
+	      read none — useful for scripts that must not depend on anyone's
+	      personal settings. A file named here that does not exist is
+	      reported; a missing ~/.queryrc is not.
+
+FILES
+       ~/.queryrc
+	      Settings, read on every run (see SETTINGS).
+
+       ~/.query_history
+	      The interactive prompt's line history.
+
+EXIT STATUS
+       0      Every PATH was answered.
+
+       1      Some PATH is in no database. The others are still answered.
+
+       2      An error: a database that is missing or is not a sumtag database,
+	      the same database given twice, or a PATH known to more than one
+	      database.
+
+       130    Interrupted (Ctrl-C).
+
+       These describe a single subcommand run from the command line; for -i see
+       INTERACTIVE MODE.  A broken pipe, such as query ... du ... | head, ends
+       the run quietly.
+
+EXAMPLES
+       The size of a directory and of each thing in it:
+
+       query --database archive.sqlite du /Volumes/tank1/photos
+
+       Which top-level directories of a volume are largest:
+
+       query --database archive.sqlite du --sort size /Volumes/tank1
+
+       Include hidden entries, such as a project's .git directory:
+
+       query --database archive.sqlite du -a /Volumes/tank1/src/proj
+
+       Sizes on two volumes scanned into separate databases:
+
+       query --database tank1.sqlite --database tank2.sqlite \
+	   du /Volumes/tank1 /Volumes/tank2
+
+       Several questions against one opening of the databases:
+
+       query --database archive.sqlite -i
+
+       Always list the largest entries first:
+
+       echo 'set sort size' >> ~/.queryrc
+
+SEE ALSO
+       bash(1), sumtag(1), refind(1), grouper(1), dedupe(1), dbmerge(1), du(1),
+       ls(1), readline(3)
+
+sumtag 0.1.0			  January 2027			       QUERY(1)

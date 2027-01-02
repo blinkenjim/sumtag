@@ -1,0 +1,454 @@
+.TH QUERY 1 "January 2027" "sumtag 0.1.0" "User Commands"
+.SH NAME
+query \- ask a sumtag database questions
+.SH SYNOPSIS
+.B query
+.BI \-\-database " DB"
+.RB [ \-\-database
+.IR DB " ...\&]"
+.B du
+.RB [ \-a ]
+.RB [ \-\-sort
+.BR name | size ]
+.I PATH\&...
+.br
+.B query
+.BI \-\-database " DB"
+.RB [ \-\-database
+.IR DB " ...\&]"
+.BR \-i " | " \-\-interactive
+.SH DESCRIPTION
+.B query
+answers questions from one or more
+.BR sumtag (1)
+databases. Like
+.BR zpool (8)
+or
+.BR apt\-get (8),
+it takes a subcommand, and each subcommand takes its own options. The
+databases are named first, with
+.BR \-\-database ,
+before the subcommand, since every subcommand reads them. With
+.BR \-i ,
+no subcommand is given on the command line; instead
+.B query
+opens the databases and reads subcommands at a prompt (see
+.BR "INTERACTIVE MODE" ).
+It reads only the databases: it never computes a checksum,
+never reads an extended attribute, and never touches the files being
+described, so the drive holding them need not be mounted. Each database is
+opened read-only and never created.
+.PP
+Subcommands:
+.TP
+.B du
+The sizes of a path and its immediate children, in the manner of
+.BR du (1).
+.SH QUERY DU
+For each
+.IR PATH ,
+.B query du
+prints the size of every immediate child of
+.I PATH
+\(em its files and subdirectories, one level deep \(em and then the size of
+.I PATH
+itself, last, as the total. A
+.I PATH
+that is a file prints a single line.
+.PP
+As with
+.BR ls (1),
+a child whose name begins with a dot (such as
+.I .git
+or
+.IR .DS_Store )
+is not listed unless
+.B \-a
+is given. Its size still counts in the total on
+.IR PATH 's
+own line, so that total is always the path's true size, and the listed
+lines may add up to less. A
+.I PATH
+named explicitly is always shown, whatever its name.
+.PP
+A size is a plain sum of the sizes the database recorded for the files
+beneath a path. Nothing is added for disk blocks, partially filled blocks,
+or the directories themselves, and a file with several hard-linked names
+counts once per name.
+.SS Files and directories
+A file is known when the database has a row for it. Directories are
+derived: the database has no table of directories, so a directory is known
+exactly when at least one stamped file lies somewhere beneath it. Empty
+directories and files that were never stamped are invisible, and a
+directory's size covers only its stamped files.
+.PP
+Paths are reconstructed as the recorded mount point joined with each
+file's path relative to it, then normalized, so the macOS firmlink form
+(a file under
+.I /Users
+recorded relative to
+.IR /System/Volumes/Data )
+appears where the user knows it. A path above a recorded mount point is a
+directory too:
+.I /Volumes
+holds the mount point
+.I /Volumes/tank1
+as its child
+.IR tank1 .
+Give each
+.I PATH
+spelled as
+.B sumtag
+recorded it; a relative path is taken from the current directory.
+.SS Missing sizes
+.B sumtag
+records file sizes only on a
+.B \-\-locate
+run, so a file may have no size in the database. Such a file counts as 0
+bytes. If any file under a
+.I PATH
+has no recorded size,
+.B query du
+reports
+.B some files have no size data
+on standard error after that path's lines; if no file under it has one, it
+reports
+.B No size data available.
+instead. Run
+.B "sumtag \-\-locate \-\-database"
+.I DB
+over the tree to record the sizes. Neither message changes the exit status.
+.SH OPTIONS
+These options belong to
+.B query
+itself and go before the subcommand.
+.TP
+.BI \-\-database " DB"
+A sumtag database to read. Required. Repeat it when the paths were scanned
+into separate databases: each
+.I PATH
+is answered by the one database that knows it. A
+.I PATH
+known to more than one of the databases is refused, because they may
+disagree and summing both would count the same files twice. Every database
+is opened and checked before the subcommand runs, and the same database
+file given twice is refused.
+.TP
+.BR \-i ", " \-\-interactive
+Open the databases, then read subcommands at a prompt instead of taking one
+from the command line. Giving a subcommand as well is an error.
+.SH DU OPTIONS
+These go after
+.BR du .
+.TP
+.BR \-a ", " \-\-all
+Also list children whose names begin with a dot. Without it they are
+omitted from the listing but still counted in the total.
+.TP
+.BR "\-\-sort name" | size
+Order each path's children:
+.B name
+lists them by name, case-insensitively \(em the order
+.B sumtag
+itself walks a tree in;
+.B size
+lists them largest first, with the name breaking ties. The path itself
+still comes last. Without
+.BR \-\-sort ,
+the
+.B sort
+setting decides (see
+.BR SETTINGS ),
+and by default that is name order.
+.SH OUTPUT
+One line per entry on standard output:
+.PP
+.EX
+1.5G  1610612736  /Volumes/tank1/photos
+.EE
+.PP
+The first column is the size exactly as GNU
+.B "du \-h \-\-apparent\-size"
+prints it: powers of 1024 with the suffixes K, M, G, T, and so on; one
+decimal place below 10; always rounded up, carrying into the next unit at
+1024 (1048575 bytes is 1.0M); and plain bytes below 1K. The second column
+is the size in bytes. Both columns are right-aligned within each
+.IR PATH 's
+block. The third is the path.
+.SH INTERACTIVE MODE
+With
+.BR \-i ,
+.B query
+opens and checks the databases once, then prints a prompt \(em the
+current directory (see
+.BR Navigation ,
+below), a space, and
+.BR > ,
+as in
+.B "/saturn >"
+\(em and reads one command per line. Subcommands are typed exactly as they would
+follow the databases on the command line:
+.PP
+.EX
+/ > du /saturn \-a \-\-sort size
+.EE
+.PP
+Each command's output is followed by a new prompt. Lines are split into
+words the way the shell splits them, so quoting works
+.RB ( "du \(dq/saturn/My Photos\(dq" ),
+but there are no wildcards, pipes, or redirections. Empty lines, and lines
+beginning with
+.BR # ,
+are ignored. Relative paths are taken against the current directory, and
+at the prompt
+.B du
+with no
+.I PATH
+reports on the current directory, as
+.BR du (1)
+does.
+.PP
+A mistake \(em an unknown command, a bad option, a path in no database
+\(em prints its usual message and returns to the prompt.
+.B help
+lists the commands;
+.B help du
+or
+.B du \-h
+shows a command's options.
+.TP
+.BR exit ", " quit ", Ctrl-D"
+End the session.
+.TP
+.B Ctrl-C
+At the prompt, discard the line being typed. While a command is running,
+stop that command and return to the prompt; the session goes on.
+.TP
+.B Tab
+Complete a command name, an option, an option's value (such as
+.B size
+after
+.BR \-\-sort ),
+or a path, from what the databases know. A directory completes with a
+trailing
+.B /
+so the next Tab continues into it;
+.B cd
+and
+.B pushd
+complete only directories. As in a shell, names beginning with a dot are
+offered once a dot has been typed, and a name containing spaces is escaped
+to match how it is being typed (with backslashes, or inside an open quote).
+Tab twice lists the choices.
+.SS Navigation
+The session keeps a current directory of its own, inside the databases
+\(em
+.B query
+never changes its real working directory. It starts as the directory
+.B query
+was run from, if a database knows it, and otherwise as
+.BR / .
+Only a directory some database knows can be entered: naming a file, or a
+path no database knows, is refused, and the current directory stays put.
+These commands work only at the prompt:
+.TP
+.BR cd " [\fIDIR\fR]"
+Change to
+.IR DIR .
+With no
+.IR DIR ,
+return to where the session started;
+.B cd \-
+returns to the previous directory and prints it.
+.TP
+.BR pushd " [\fIDIR\fR]"
+Save the current directory on the directory stack and change to
+.IR DIR .
+With no
+.IR DIR ,
+swap the current directory with the top of the stack. Prints the stack.
+.TP
+.B popd
+Change to the directory on top of the stack, removing it. Prints the
+stack.
+.TP
+.B dirs
+Print the current directory, then the saved ones, most recent first.
+.TP
+.BR pwd ", " cwd
+Print the current directory.
+.PP
+These follow
+.BR bash (1),
+without its
+.BI + N
+and
+.BI \- N
+stack forms.
+.SS Settings
+.TP
+.BR set " [\fINAME\fR [\fIVALUE\fR]]"
+With no arguments, list every setting, its value, and where the value came
+from; with
+.I NAME
+alone, show that one; with a
+.IR VALUE ,
+change it for the rest of the session. See
+.BR SETTINGS .
+.SS Editing and history
+
+Lines can be edited with the usual
+.BR readline (3)
+keys, and Up and Down recall earlier lines. The history is kept between
+sessions in
+.IR ~/.query_history .
+.PP
+When standard input is not a terminal
+.RB ( "query \-\-database db.sqlite \-i < commands.txt" ),
+no prompts are printed and no history is kept: the lines are simply run in
+order, which makes small scripts possible.
+.PP
+A session exits 0 when it ends, however its commands fared. It exits 2
+without ever prompting if a database cannot be opened.
+.SH SETTINGS
+Settings are standing defaults for the subcommands' options. They come from
+the file
+.I ~/.queryrc
+\(em read on every run, \%one-shot or interactive \(em and from
+.B set
+at the interactive prompt; they cannot be given on the \%one-shot command
+line, where an option on the subcommand itself says the same thing.
+.I ~/.queryrc
+holds lines of the form
+.PP
+.EX
+set sort size
+.EE
+.PP
+along with blank lines and lines beginning with
+.BR # .
+A line that is not a valid
+.B set
+is reported, with the file and line number, and skipped; the run goes on.
+A change made with
+.B set
+at the prompt lasts for that session only:
+.B query
+never writes
+.IR ~/.queryrc .
+.PP
+An option given to a subcommand always wins; after that, a
+.B set
+at the prompt, then
+.IR ~/.queryrc ,
+then the subcommand's built-in default. A subcommand's help
+.RB ( "du \-h" )
+shows the default in force and where it came from. So far there is one
+setting:
+.TP
+.B sort
+The default for the subcommands'
+.B \-\-sort
+option:
+.B name
+or
+.BR size ,
+or
+.B default
+for each subcommand's built-in order. A key is accepted if any subcommand
+sorts by it; a subcommand that does not keeps its built-in order.
+.SH ENVIRONMENT
+.TP
+.B QUERYRC
+The settings file to read instead of
+.IR ~/.queryrc .
+Set it empty to read none \(em useful for scripts that must not depend on
+anyone's personal settings. A file named here that does not exist is
+reported; a missing
+.I ~/.queryrc
+is not.
+.SH FILES
+.TP
+.I ~/.queryrc
+Settings, read on every run (see
+.BR SETTINGS ).
+.TP
+.I ~/.query_history
+The interactive prompt's line history.
+.SH EXIT STATUS
+.TP
+.B 0
+Every
+.I PATH
+was answered.
+.TP
+.B 1
+Some
+.I PATH
+is in no database. The others are still answered.
+.TP
+.B 2
+An error: a database that is missing or is not a sumtag database, the same
+database given twice, or a
+.I PATH
+known to more than one database.
+.TP
+.B 130
+Interrupted (Ctrl-C).
+.PP
+These describe a single subcommand run from the command line; for
+.B \-i
+see
+.BR "INTERACTIVE MODE" .
+A broken pipe, such as
+.BR "query ... du ... | head" ,
+ends the run quietly.
+.SH EXAMPLES
+The size of a directory and of each thing in it:
+.PP
+.EX
+query \-\-database archive.sqlite du /Volumes/tank1/photos
+.EE
+.PP
+Which top-level directories of a volume are largest:
+.PP
+.EX
+query \-\-database archive.sqlite du \-\-sort size /Volumes/tank1
+.EE
+.PP
+Include hidden entries, such as a project's
+.I .git
+directory:
+.PP
+.EX
+query \-\-database archive.sqlite du \-a /Volumes/tank1/src/proj
+.EE
+.PP
+Sizes on two volumes scanned into separate databases:
+.PP
+.EX
+query \-\-database tank1.sqlite \-\-database tank2.sqlite \e
+    du /Volumes/tank1 /Volumes/tank2
+.EE
+.PP
+Several questions against one opening of the databases:
+.PP
+.EX
+query \-\-database archive.sqlite \-i
+.EE
+.PP
+Always list the largest entries first:
+.PP
+.EX
+echo \(aqset sort size\(aq >> ~/.queryrc
+.EE
+.SH SEE ALSO
+.BR bash (1),
+.BR sumtag (1),
+.BR refind (1),
+.BR grouper (1),
+.BR dedupe (1),
+.BR dbmerge (1),
+.BR du (1),
+.BR ls (1),
+.BR readline (3)
